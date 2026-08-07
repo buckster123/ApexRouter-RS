@@ -62,7 +62,9 @@ RUN python3 -m venv /opt/comfy-venv \
  && /opt/comfy-venv/bin/pip install --no-cache-dir -U pip setuptools wheel \
  && /opt/comfy-venv/bin/pip install --no-cache-dir \
         --index-url "${TORCH_INDEX}" \
-        "torch==${TORCH_VERSION}" torchvision torchaudio \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCH_VERSION}" \
+        "torchaudio==${TORCH_VERSION}" \
  && git init /opt/ComfyUI \
  && git -C /opt/ComfyUI remote add origin https://github.com/comfyanonymous/ComfyUI.git \
  && git -C /opt/ComfyUI fetch --depth 1 origin "${COMFYUI_REF}" \
@@ -75,9 +77,14 @@ RUN python3 -m venv /opt/comfy-venv \
         "safetensors>=0.4" \
         "einops" \
         "sentencepiece" \
+ && /opt/comfy-venv/bin/pip install --no-cache-dir \
+        --index-url "${TORCH_INDEX}" \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCH_VERSION}" \
+        "torchaudio==${TORCH_VERSION}" \
  && mkdir -p /opt/ComfyUI/custom_nodes /run/studio /workspace \
  && printf '%s\n' "${COMFYUI_REF}" > /opt/ComfyUI/.studio-pin \
- && /opt/comfy-venv/bin/python -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
+ && /opt/comfy-venv/bin/python -c "import torch, torchaudio; print('torch', torch.__version__, 'ta', torchaudio.__version__, 'cuda', torch.version.cuda)"
 
 # Optional custom-node packs: --build-arg CUSTOM_NODES="owner/repo@sha,owner2/repo2@ref"
 # Empty by default — R3 used stock ComfyUI + fixed workflow JSONs (Imaginarium owns graphs).

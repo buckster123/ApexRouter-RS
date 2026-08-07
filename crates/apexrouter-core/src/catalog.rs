@@ -654,7 +654,9 @@ pub fn default_studio_recipe(studio_image: &str) -> Recipe {
                 disk_gb: 2000,
                 env: std::collections::BTreeMap::from([
                     ("HOST".into(), "127.0.0.1".into()),
-                    ("MODEL_SOURCE".into(), "modelscope".into()),
+                    // EU/US boxes: hf + hf_transfer. modelscope + HF_ENDPOINT=hf-mirror
+                    // is for CN hosts only — mirror from DE was ~2 MB/s vs ~28 MB/s direct.
+                    ("MODEL_SOURCE".into(), "hf".into()),
                     ("STUDIO_SERVICES".into(), "llm video image".into()),
                 ]),
                 onstart: "bash /app/studio.sh > /var/log/studio.log 2>&1 &".into(),

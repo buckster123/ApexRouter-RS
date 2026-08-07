@@ -364,11 +364,17 @@ async fn up_rent(
         })
         .ok_or_else(|| ApiError::not_found(format!("no profile `{profile_id}`")))?;
 
-    let offer_id = if let Some(oid) = req.offer_id {
-        oid
-    } else {
-        resolve_studio_offer(api.as_ref(), &profile, machine_id, req.max_usd_per_hour).await?
-    };
+    let offer = resolve_studio_offer(
+        api.as_ref(),
+        &profile,
+        machine_id,
+        req.max_usd_per_hour,
+        req.offer_id,
+    )
+    .await?;
+    let offer_id = offer.id;
+    // Prefer the offer's live machine_id over the recipe pin (pin may be off-market).
+    let record_machine_id = offer.machine_id.or(machine_id);
 
     let container = studio_to_container(&launch, &cfg.docker.studio);
     let rent_req = RentRequest {
@@ -386,10 +392,20 @@ async fn up_rent(
     let max_boot = cfg.vast.max_boot_secs;
     let recipe_id_job = recipe.id.clone();
     let job = s.jobs.spawn_with("studio.rent", move |h| async move {
-        h.progress(Some(5.0), format!("reserving offer {offer_id}"));
-        let id =
-            apexrouter_providers::vast::rent(api.as_ref(), &ledger, &rent_req, approval, &state.tx)
-                .await?;
+        h.progress(
+            Some(5.0),
+            format!("reserving offer {offer_id} (${:.4}/hr)", offer.dph_total),
+        );
+        // rent_with_offer: vast id-equality search is flaky; use the offer we just ranked.
+        let id = apexrouter_providers::vast::rent_with_offer(
+            api.as_ref(),
+            &ledger,
+            &rent_req,
+            &offer,
+            approval,
+            &state.tx,
+        )
+        .await?;
         h.progress(Some(30.0), format!("instance {} created; booting", id.0));
         let phase =
             apexrouter_providers::vast::watch_boot(api.as_ref(), id, max_boot, &state.tx).await?;
@@ -400,7 +416,7 @@ async fn up_rent(
 
         let studio = StudioRecord {
             instance_id: id,
-            machine_id,
+            machine_id: record_machine_id,
             recipe_id: Some(recipe_id_job),
             profile_id: Some(profile_id),
             service_ids: Vec::new(),
@@ -712,40 +728,49 @@ async fn resolve_studio_offer(
     profile: &SearchProfile,
     machine_id: Option<u64>,
     max_usd: f64,
-) -> Result<u64, ApiError> {
-    let mut overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(50);
-    // Prefer verified when the profile does not say otherwise (S21).
-    let mut q = profile_to_query(profile, &overrides);
-    if q.verified.is_none() {
-        q.verified = Some(true);
-    }
-    // search_unified takes profile + overrides; put verified into overrides.extra if needed.
-    let _ = q;
+    pin_offer_id: Option<u64>,
+) -> Result<apexrouter_protocol::Offer, ApiError> {
+    let mut overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
     let result = search_unified(api, profile, &overrides)
         .await
         .map_err(ApiError::from)?;
     let mut offers = result.offers;
     if offers.is_empty() {
-        // Retry without verified preference.
-        overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(50);
+        overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
         let result = search_unified(api, profile, &overrides)
             .await
             .map_err(ApiError::from)?;
         offers = result.offers;
     }
+    // Prefer ≥40 GiB/card so 23k/32k MiB Comfy reservations fit (stock 24GB 4090s will not).
+    let fat: Vec<_> = offers
+        .iter()
+        .filter(|o| o.gpu_ram >= 40_000)
+        .cloned()
+        .collect();
+    let pool = if fat.is_empty() { offers } else { fat };
+
+    if let Some(oid) = pin_offer_id {
+        return pool.into_iter().find(|o| o.id == oid).ok_or_else(|| {
+            ApiError::conflict(format!(
+                "offer {oid} is not in the current ranked page for profile `{}` \
+                     (re-run `vast offers` — market rows churn)",
+                profile.id
+            ))
+        });
+    }
     if let Some(mid) = machine_id {
-        if let Some(o) = offers.iter().find(|o| o.machine_id == Some(mid)) {
-            return Ok(o.id);
+        if let Some(o) = pool.iter().find(|o| o.machine_id == Some(mid)).cloned() {
+            return Ok(o);
         }
-        // Machine pin missed — fall through to best offer with a note in the error if empty.
         tracing::warn!(
             machine_id = mid,
             "studio machine pin not in market; falling back to ranked search"
         );
     }
-    offers.first().map(|o| o.id).ok_or_else(|| {
+    pool.into_iter().next().ok_or_else(|| {
         ApiError::conflict(format!(
-            "no offers matched profile `{}` under ${max_usd:.2}/hr",
+            "no offers matched profile `{}` under ${max_usd:.2}/hr (need ~48GB/card)",
             profile.id
         ))
     })

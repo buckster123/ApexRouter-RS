@@ -309,6 +309,60 @@ pub async fn rent(
     // and still create a $3.34/hr box by naming its offer_id — which is how SpendApproval
     // was hollow for rent while wake already compared live rate.
     let offer = resolve_offer(api, offer_id).await?;
+    rent_resolved(api, ledger, req, &offer, approval, tx).await
+}
+
+/// [`rent`] when the caller already holds a live [`Offer`] from the same search the
+/// operator saw (e.g. studio up). Skips the market re-lookup that can miss an id when
+/// vast's `id` equality filter is ignored and a wide search is unordered.
+///
+/// # Errors
+/// Same money gates as [`rent`].
+pub async fn rent_with_offer(
+    api: &dyn VastApi,
+    ledger: &Ledger,
+    req: &RentRequest,
+    offer: &Offer,
+    approval: SpendApproval,
+    tx: &broadcast::Sender<Event>,
+) -> Result<InstanceId> {
+    if !req.confirm {
+        return Err(Error::Invalid {
+            what: "rent request".to_owned(),
+            why: "`confirm` is false; call `preview` for a cost preview instead".to_owned(),
+        });
+    }
+    let requested = Money::from_usd(req.max_usd_per_hour);
+    if requested > approval.max_usd_per_hour() {
+        return Err(Error::Invalid {
+            what: "rent request".to_owned(),
+            why: format!(
+                "the request asks for up to {requested}/hr but the approval covers only {}/hr",
+                approval.max_usd_per_hour()
+            ),
+        });
+    }
+    if req.offer_id.is_some_and(|id| id != offer.id) {
+        return Err(Error::Invalid {
+            what: "rent request".to_owned(),
+            why: format!(
+                "request offer_id {:?} does not match the provided offer {}",
+                req.offer_id, offer.id
+            ),
+        });
+    }
+    rent_resolved(api, ledger, req, offer, approval, tx).await
+}
+
+async fn rent_resolved(
+    api: &dyn VastApi,
+    ledger: &Ledger,
+    req: &RentRequest,
+    offer: &Offer,
+    approval: SpendApproval,
+    tx: &broadcast::Sender<Event>,
+) -> Result<InstanceId> {
+    let offer_id = offer.id;
     let offer_rate = Money::from_usd(offer.dph_total);
     if offer_rate > approval.max_usd_per_hour() {
         return Err(Error::Invalid {
