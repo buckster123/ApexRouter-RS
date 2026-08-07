@@ -651,11 +651,13 @@ pub fn default_studio_recipe(studio_image: &str) -> Recipe {
             launch: StudioLaunch {
                 image: studio_image.to_owned(),
                 image_type: ImageType::Studio,
-                disk_gb: 2000,
+                // 250 GB fits Qwen3.6-27B Q5 (~20G) + Wan/Qwen-Image weights with headroom.
+                // 2000 GB was R3's "never fill up" number and costs ~$1.8/hr storage on EU hosts.
+                disk_gb: 250,
                 env: std::collections::BTreeMap::from([
                     ("HOST".into(), "127.0.0.1".into()),
                     // EU/US boxes: hf + hf_transfer. modelscope + HF_ENDPOINT=hf-mirror
-                    // is for CN hosts only — mirror from DE was ~2 MB/s vs ~28 MB/s direct.
+                    // is for CN hosts only (GFW workaround); mainland is often cheaper but rare.
                     ("MODEL_SOURCE".into(), "hf".into()),
                     ("STUDIO_SERVICES".into(), "llm video image".into()),
                 ]),
