@@ -30,10 +30,18 @@
 //!
 //! Rule 1 applies to **reads as well as mutations** — a successful rebinding makes the
 //! attacker's page same-origin, and `GET /v1/snapshot` then hands it the whole rig. Rules 2
-//! and 3 stay on mutations only, because a cross-origin *read* is exactly what
-//! `[server] proxy_cors_origins` exists to permit. In both cases a valid bearer is the
-//! escape hatch: a browser cannot forge one, so a deployment behind a reverse proxy that
-//! rewrites `Host` keeps working (and, being non-loopback, it has a token by §9.1 anyway).
+//! and 3 stay off ordinary GETs, because a cross-origin *read* is exactly what
+//! `[server] proxy_cors_origins` exists to permit. They **do** run on:
+//!
+//! * every mutation (`POST /switch`, control writes);
+//! * every **proxy POST** that is `Scope::Read` (inference) — a CORS simple request can
+//!   bill a Together pin without reading the response (audit F006);
+//! * `GET /ws` — the first frame is the whole rig, and WebSocket is not CORS (audit F007).
+//!
+//! `/metrics` stays bearer-free (CHARTER D3) but still runs Rule 1 (audit F018). `/health`
+//! stays ungated. In every gated case a valid bearer is the escape hatch: a browser cannot
+//! forge one, so a deployment behind a reverse proxy that rewrites `Host` keeps working
+//! (and, being non-loopback, it has a token by §9.1 anyway).
 //!
 //! # Refusal bodies
 //!
@@ -276,12 +284,12 @@ pub fn require_mutation_origin(
 /// proxy_router(router).layer(from_fn_with_state(state.clone(), auth::mutation_gate))
 /// ```
 ///
-/// Requests the scope table calls reads — every inference path, `/v1/models`, `/health`,
-/// `/providers` — pass through untouched, so this cannot slow or reject the data plane.
+/// Every request runs Rule 1 (`Host`). Mutations still run the full origin gate. Inference
+/// POSTs — `Scope::Read` on purpose — still run Rule 2 unless `Origin` is in
+/// `[server] proxy_cors_origins`, because a CORS simple request can spend without reading
+/// the response (audit F006). GETs other than `/ws` stay Origin-open so a listed CORS
+/// origin can read `/v1/models`.
 pub async fn mutation_gate(State(s): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if required_scope(req.uri().path(), req.method()) == Scope::Read {
-        return next.run(req).await;
-    }
     let cfg = s.cfg.load_full();
     let bind = req.extensions().get::<ListenerBind>().map(|b| b.0);
     let bind = bind.unwrap_or_else(|| {
@@ -290,7 +298,15 @@ pub async fn mutation_gate(State(s): State<Arc<AppState>>, req: Request, next: N
             .parse()
             .unwrap_or_else(|_| fallback_bind(&cfg.server))
     });
-    match require_mutation_origin(req.headers(), &bind, &cfg.server) {
+    let expected = configured_token(&cfg.server);
+    match gate_proxy_request(
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+        &bind,
+        &cfg.server,
+        expected.as_deref(),
+    ) {
         Ok(()) => next.run(req).await,
         Err(refusal) => refusal,
     }
@@ -322,7 +338,17 @@ fn authorize(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<RequestAuth, Response> {
-    if is_public(uri.path()) {
+    if is_health(uri.path()) {
+        return Ok(RequestAuth {
+            scope: Scope::Read,
+            via: AuthVia::Public,
+        });
+    }
+    // Bearer-free scrape (D3) still runs Rule 1 — a rebound page must not read counters
+    // (audit F018). GET/HEAD only; a PATCH is a mutation and takes the origin gate below
+    // so the mounting probe's 403 still means "behind require_auth".
+    if is_metrics(uri.path()) && matches!(*method, Method::GET | Method::HEAD) {
+        require_host_allowlist(headers, bind, server, expected)?;
         return Ok(RequestAuth {
             scope: Scope::Read,
             via: AuthVia::Public,
@@ -330,7 +356,7 @@ fn authorize(
     }
 
     let need = required_scope(uri.path(), method);
-    if need > Scope::Read {
+    if need > Scope::Read || is_ws(uri.path()) {
         require_mutation_origin_with(headers, bind, server, expected)?;
     } else {
         require_host_allowlist(headers, bind, server, expected)?;
@@ -450,11 +476,83 @@ fn bearer_matches(h: &HeaderMap, expected: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-/// `/v1/shutdown` and friends need auth; `/health` never does — every smoke test, the Slint
-/// client's reachability probe and `apexrouter serve`'s own autostart poll depend on it
-/// answering before any credential exists.
-fn is_public(path: &str) -> bool {
-    matches!(path.trim_end_matches('/'), "/health" | "/metrics")
+/// The proxy listener's gate, as a pure function so F006 is a unit test rather than a curl.
+///
+/// 1. Rule 1 (`Host`) on every request, including inference GETs.
+/// 2. Full origin gate on mutations (`POST /switch`).
+/// 3. Rule 2 on remaining POSTs (inference) unless `Origin` is in `proxy_cors_origins`
+///    or a bearer is present. curl / the CLI send neither Origin nor Sec-Fetch-Site and
+///    pass unchanged.
+fn gate_proxy_request(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    bind: &SocketAddr,
+    server: &ServerCfg,
+    expected: Option<&str>,
+) -> Result<(), Response> {
+    require_host_allowlist(headers, bind, server, expected)?;
+    let need = required_scope(path, method);
+    if need > Scope::Read {
+        return require_mutation_origin_with(headers, bind, server, expected);
+    }
+    if *method == Method::POST {
+        return require_proxy_spend_origin(headers, server, expected);
+    }
+    Ok(())
+}
+
+/// Rule 2 for a proxy POST that can spend (inference). Same-origin and curl pass;
+/// a listed `[server] proxy_cors_origins` entry (or `*`) is the explicit browser allow.
+fn require_proxy_spend_origin(
+    h: &HeaderMap,
+    cfg: &ServerCfg,
+    expected: Option<&str>,
+) -> Result<(), Response> {
+    let host = host_of(h).unwrap_or_default();
+    if same_origin(h, host) {
+        return Ok(());
+    }
+    if proxy_cors_allows(h, &cfg.proxy_cors_origins) {
+        return Ok(());
+    }
+    if bearer_matches(h, expected) {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        "cross-origin request refused: this POST can spend. A browser page on another \
+         origin may not send inference through this proxy; add the origin to \
+         [server] proxy_cors_origins or present a bearer token if you meant it",
+    ))
+}
+
+/// `[server] proxy_cors_origins` membership. `"*"` is the LocalRouter opt-in and allows any
+/// Origin; any other entry is an exact match on the request's `Origin`.
+fn proxy_cors_allows(h: &HeaderMap, allowed: &[String]) -> bool {
+    if allowed.iter().any(|a| a == "*") {
+        return true;
+    }
+    let Some(origin) = h.get(ORIGIN).and_then(|v| v.to_str().ok()).map(str::trim) else {
+        return false;
+    };
+    !origin.is_empty() && allowed.iter().any(|a| a == origin)
+}
+
+/// `/health` never does auth — every smoke test, the Slint client's reachability probe and
+/// `apexrouter serve`'s own autostart poll depend on it answering before any credential exists.
+fn is_health(path: &str) -> bool {
+    path.trim_end_matches('/') == "/health"
+}
+
+/// Prometheus text. Bearer-free after Rule 1 (audit F018).
+fn is_metrics(path: &str) -> bool {
+    path.trim_end_matches('/') == "/metrics"
+}
+
+/// The snapshot socket. Mutation-equivalent Origin: WebSocket is not CORS (audit F007).
+fn is_ws(path: &str) -> bool {
+    path.trim_end_matches('/') == "/ws"
 }
 
 /// The data plane. `Read`, deliberately — see [`required_scope`].
@@ -809,6 +907,139 @@ mod tests {
         let auth = authorize(&cfg(), None, None, &bind(), &m, &u, &HeaderMap::new())
             .expect("/health must answer before any credential exists");
         assert_eq!(auth.via, AuthVia::Public);
+    }
+
+    #[test]
+    fn metrics_is_bearer_free_but_a_rebinding_host_is_refused() {
+        let (m, u) = get("/metrics");
+        let ok = authorize(&cfg(), None, None, &bind(), &m, &u, &headers(&local_host()))
+            .expect("a local scrape must not need a token");
+        assert_eq!(ok.via, AuthVia::Public);
+
+        let rebound = authorize(
+            &cfg(),
+            None,
+            peer("127.0.0.1:1"),
+            &bind(),
+            &m,
+            &u,
+            &headers(&[("host", "evil.example.com:2739")]),
+        );
+        assert_eq!(
+            status_of(&rebound.expect_err("F018: foreign Host on /metrics")),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn get_ws_is_refused_from_a_foreign_origin() {
+        let (m, u) = get("/ws");
+        let foreign = headers(&[("host", CONTROL), ("origin", "http://evil.example")]);
+        let r = authorize(&cfg(), None, peer("127.0.0.1:1"), &bind(), &m, &u, &foreign);
+        assert_eq!(
+            status_of(&r.expect_err("F007: /ws is a mutation-equivalent read")),
+            StatusCode::FORBIDDEN
+        );
+
+        let curl = authorize(
+            &cfg(),
+            None,
+            peer("127.0.0.1:1"),
+            &bind(),
+            &m,
+            &u,
+            &headers(&local_host()),
+        )
+        .expect("CLI / curl send no Origin and must still upgrade");
+        assert_eq!(curl.via, AuthVia::LoopbackBypass);
+
+        let ui = headers(&[
+            ("host", CONTROL),
+            ("origin", "http://127.0.0.1:2739"),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        assert!(
+            authorize(&cfg(), None, peer("127.0.0.1:1"), &bind(), &m, &u, &ui).is_ok(),
+            "the embedded UI is same-origin with /ws"
+        );
+    }
+
+    #[test]
+    fn a_rebinding_host_is_refused_on_a_proxy_read() {
+        let proxy: SocketAddr = "127.0.0.1:8888".parse().expect("proxy bind");
+        let r = gate_proxy_request(
+            &Method::GET,
+            "/v1/models",
+            &headers(&[("host", "evil.example.com:8888")]),
+            &proxy,
+            &cfg(),
+            None,
+        );
+        assert_eq!(
+            status_of(&r.expect_err("F006: Host on every proxy request")),
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            gate_proxy_request(
+                &Method::GET,
+                "/v1/models",
+                &headers(&[("host", "127.0.0.1:8888")]),
+                &proxy,
+                &cfg(),
+                None,
+            )
+            .is_ok(),
+            "a local GET /v1/models must still pass"
+        );
+    }
+
+    #[test]
+    fn a_cross_origin_inference_post_is_refused_unless_the_origin_is_listed() {
+        let proxy: SocketAddr = "127.0.0.1:8888".parse().expect("proxy bind");
+        let evil = headers(&[
+            ("host", "127.0.0.1:8888"),
+            ("origin", "http://evil.example"),
+        ]);
+        let r = gate_proxy_request(
+            &Method::POST,
+            "/v1/chat/completions",
+            &evil,
+            &proxy,
+            &cfg(),
+            None,
+        );
+        assert_eq!(
+            status_of(&r.expect_err("F006: inference POST is a spend path")),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut listed = cfg();
+        listed.proxy_cors_origins = vec!["http://evil.example".into()];
+        assert!(
+            gate_proxy_request(
+                &Method::POST,
+                "/v1/chat/completions",
+                &evil,
+                &proxy,
+                &listed,
+                None,
+            )
+            .is_ok(),
+            "an origin in proxy_cors_origins may send inference"
+        );
+
+        assert!(
+            gate_proxy_request(
+                &Method::POST,
+                "/v1/chat/completions",
+                &headers(&[("host", "127.0.0.1:8888")]),
+                &proxy,
+                &cfg(),
+                None,
+            )
+            .is_ok(),
+            "curl / the CLI send no Origin and must still complete"
+        );
     }
 
     // ---- the token -------------------------------------------------------------------

@@ -837,12 +837,10 @@ fn listener_died(
 /// listener's address rather than only the configured bind string.
 pub fn api_router(state: Arc<AppState>) -> axum::Router {
     let bind = auth::ListenerBind(state.cfg().control_bind());
-    // `/health` and `/metrics` are the only unversioned public control paths (CHARTER D3 /
-    // ARCHITECTURE §6.2). Metrics is scrape-friendly: loopback bypass covers Prometheus on
-    // the same host; a non-loopback bind still requires the bearer for everything else.
-    let public = axum::Router::new()
-        .route("/health", get(control_health).head(control_health))
-        .route("/metrics", get(control_metrics));
+    // `/health` is the only path outside `require_auth` (CHARTER D3 / smoke / autostart).
+    // `/metrics` is still bearer-free (D3) but sits *behind* the auth layer so Rule 1
+    // (`Host`) runs — a rebound page must not scrape counters (audit F018).
+    let public = axum::Router::new().route("/health", get(control_health).head(control_health));
 
     let authed = v1_routes().route_layer(axum::middleware::from_fn_with_state(
         Arc::clone(&state),
@@ -893,6 +891,7 @@ pub fn api_router(state: Arc<AppState>) -> axum::Router {
 fn v1_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/ws", get(ws::ws_handler))
+        .route("/metrics", get(control_metrics))
         .merge(api::router())
         .merge(api::rig::router())
         .merge(api::fit::router())
@@ -923,10 +922,11 @@ async fn control_health(State(s): State<Arc<AppState>>) -> Json<serde_json::Valu
 
 /// `GET /metrics` — Prometheus text exposition (ARCHITECTURE §4.5 / R-07).
 ///
-/// Public on the control listener so a local scraper does not need a bearer. Body is pure
-/// text; gauges come from the live registry, counters from `RequestFinished` via
-/// [`attach_telemetry`]. Rig VRAM gauges are omitted here (would require a network-free
-/// scan on every scrape); backend gauges and request counters are the product signal.
+/// Bearer-free on the control listener so a local scraper does not need a token; Rule 1
+/// (`Host`) still runs via [`auth::require_auth`] (audit F018). Body is pure text; gauges
+/// come from the live registry, counters from `RequestFinished` via [`attach_telemetry`].
+/// Rig VRAM gauges are omitted here (would require a network-free scan on every scrape);
+/// backend gauges and request counters are the product signal.
 async fn control_metrics(State(s): State<Arc<AppState>>) -> Response {
     let body = s.telemetry.prometheus(s.router.registry(), None);
     (
@@ -962,7 +962,8 @@ async fn control_not_found() -> Response {
 /// it still serves one mutation — `POST /switch` — and a DNS-rebinding page that makes
 /// `Host: evil.example:8888` same-origin must not reach it. Rules 1 and 3 live in
 /// [`auth::mutation_gate`]; rule 2 is also enforced inside the switch handler as defence in
-/// depth. Inference paths are `Scope::Read` and pass the gate untouched.
+/// depth. Inference GETs still skip Rule 2 (so `proxy_cors_origins` can read `/v1/models`);
+/// inference POSTs run Rule 2 unless the Origin is listed (audit F006).
 pub fn proxy_app(state: &Arc<AppState>) -> axum::Router {
     let bind = auth::ListenerBind(state.cfg().proxy_bind());
     // axum applies layers outside-in (first `.layer` = outermost). Order:
@@ -1905,6 +1906,155 @@ mod tests {
             res.status(),
             StatusCode::FORBIDDEN,
             "rebinding Host must not reach POST /switch: {}",
+            res.text().await.unwrap_or_default()
+        );
+    }
+
+    /// F006: Rule 1 on every proxy request, not only mutations.
+    #[tokio::test]
+    async fn proxy_models_refuses_a_dns_rebinding_host() {
+        let fx = fixture();
+        let cfg = fx.config();
+        let proxy_port = cfg.proxy_bind().port();
+        fx.write_config(&cfg);
+
+        let state = build_state(fx.paths.clone(), cfg.clone(), fx.lock())
+            .await
+            .expect("state");
+        let proxy = spawn_on(cfg.proxy_bind(), "proxy", proxy_app(&state)).await;
+
+        let res = client()
+            .get(format!("http://{proxy}/v1/models"))
+            .header(header::HOST, format!("evil.example.com:{proxy_port}"))
+            .send()
+            .await
+            .expect("proxy answered");
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "rebinding Host must not read /v1/models: {}",
+            res.text().await.unwrap_or_default()
+        );
+    }
+
+    /// F006: a CORS simple POST can spend; Rule 2 runs on inference even though the
+    /// scope table calls it Read. curl (no Origin) still reaches the handler.
+    #[tokio::test]
+    async fn proxy_chat_refuses_a_cross_origin_post_and_allows_curl() {
+        let fx = fixture();
+        let cfg = fx.config();
+        fx.write_config(&cfg);
+
+        let state = build_state(fx.paths.clone(), cfg.clone(), fx.lock())
+            .await
+            .expect("state");
+        let proxy = spawn_on(cfg.proxy_bind(), "proxy", proxy_app(&state)).await;
+
+        let foreign = client()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .header(header::ORIGIN, "http://evil.example")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(r#"{"model":"auto","messages":[]}"#)
+            .send()
+            .await
+            .expect("proxy answered");
+        assert_eq!(
+            foreign.status(),
+            StatusCode::FORBIDDEN,
+            "cross-origin inference POST must not spend: {}",
+            foreign.text().await.unwrap_or_default()
+        );
+
+        let curl = client()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"model":"auto","messages":[]}"#)
+            .send()
+            .await
+            .expect("proxy answered");
+        assert_ne!(
+            curl.status(),
+            StatusCode::FORBIDDEN,
+            "curl (no Origin) must still reach the handler: {}",
+            curl.text().await.unwrap_or_default()
+        );
+    }
+
+    /// F018: `/metrics` stays bearer-free; Rule 1 still runs.
+    #[tokio::test]
+    async fn metrics_refuses_a_dns_rebinding_host_and_answers_a_local_scrape() {
+        let fx = fixture();
+        let cfg = fx.config();
+        let control_port = cfg.control_bind().port();
+        fx.write_config(&cfg);
+
+        let state = build_state(fx.paths.clone(), cfg.clone(), fx.lock())
+            .await
+            .expect("state");
+        let control = spawn_on(
+            cfg.control_bind(),
+            "control",
+            api_router(Arc::clone(&state)),
+        )
+        .await;
+
+        let rebound = client()
+            .get(format!("http://{control}/metrics"))
+            .header(header::HOST, format!("evil.example.com:{control_port}"))
+            .send()
+            .await
+            .expect("control answered");
+        assert_eq!(
+            rebound.status(),
+            StatusCode::FORBIDDEN,
+            "rebinding Host must not scrape /metrics: {}",
+            rebound.text().await.unwrap_or_default()
+        );
+
+        let local = client()
+            .get(format!("http://{control}/metrics"))
+            .send()
+            .await
+            .expect("control answered");
+        assert_eq!(local.status(), StatusCode::OK);
+        let body = local.text().await.expect("body");
+        assert!(
+            body.contains("apexrouter_") || body.contains("# TYPE"),
+            "local scrape must still be Prometheus text: {body:?}"
+        );
+    }
+
+    /// F007: foreign Origin on `/ws` is 403; the handler never upgrades.
+    #[tokio::test]
+    async fn ws_refuses_a_foreign_origin() {
+        let fx = fixture();
+        let cfg = fx.config();
+        fx.write_config(&cfg);
+
+        let state = build_state(fx.paths.clone(), cfg.clone(), fx.lock())
+            .await
+            .expect("state");
+        let control = spawn_on(
+            cfg.control_bind(),
+            "control",
+            api_router(Arc::clone(&state)),
+        )
+        .await;
+
+        let res = client()
+            .get(format!("http://{control}/ws"))
+            .header(header::ORIGIN, "http://evil.example")
+            .header(header::UPGRADE, "websocket")
+            .header(header::CONNECTION, "Upgrade")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .expect("control answered");
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "foreign Origin must not upgrade /ws: {}",
             res.text().await.unwrap_or_default()
         );
     }
