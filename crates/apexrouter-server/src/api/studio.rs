@@ -12,27 +12,40 @@
 //! Comfy lanes are ServiceRecords, never Backends (S2). Only OpenAI-routed services
 //! enter the routing table.
 
-use super::{now_unix, register_backend, ApiError, ApiResult};
+use super::{
+    apply_routes, bind_alias, now_unix, register_started, render_issues, ApiError, ApiResult,
+};
 use crate::api::vast::{self, ensure_tunnel};
 use crate::jobs::JobHandle;
 use crate::state::AppState;
 use apexrouter_core::catalog;
 use apexrouter_core::ledger::Ledger;
-use apexrouter_core::money::{ApprovalSource, SpendApproval};
-use apexrouter_protocol::{
-    Alias, BackendId, BootPhase, ContainerLaunch, ContainerRuntime, DesiredState, Event, ImageType,
-    InstanceId, JobRecord, Money, RecipeId, RecipeKind, RentRequest, SearchProfile, ServiceId,
-    ServiceRecord, ServiceRouting, ServiceRuntime, StudioLaunch, StudioRecord, StudioStatus,
-    StudioUpPath, StudioUpRequest, VastSpec,
+use apexrouter_core::money::{ApprovalError, ApprovalSource, SpendApproval};
+use apexrouter_core::studio::{
+    plan_openai_services, qwen36_27b_q5_meta, studio_96gb_device_caps, DEFAULT_STUDIO_HEADROOM_MB,
+    QWEN36_27B_Q5_WEIGHTS_BYTES,
 };
-use apexrouter_providers::vast::{profile_to_query, search_unified, QueryOverrides, VastApi};
+use apexrouter_protocol::{
+    Alias, BackendId, BootPhase, ContainerLaunch, ContainerRuntime, DesiredState, EndpointRecord,
+    EndpointSpec, Event, ImageType, InstanceId, JobId, JobRecord, Money, NglPlan, RecipeId,
+    RecipeKind, RentRequest, SearchProfile, ServiceId, ServiceLiveness, ServiceRecord,
+    ServiceRouting, ServiceRuntime, StudioLaunch, StudioRecord, StudioStatus, StudioUpPath,
+    StudioUpRequest, VastSpec,
+};
+use apexrouter_providers::vast::{
+    search_unified, watch_boot_on_expire, QueryOverrides, VastApi, WatchdogExpire,
+};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Default recipe when the body omits `recipe_id`.
 const DEFAULT_RECIPE: &str = "studio-96gb";
@@ -159,12 +172,15 @@ async fn build_status(s: &Arc<AppState>) -> Result<StudioStatus, ApiError> {
 // up
 // ----------------------------------------------------------------------------------------
 
-/// Query params shared with the vast money gate (`?source=cli`).
+/// Query params shared with the vast money gate (`?source=cli`, `?approval=`).
 #[derive(Debug, Default, Deserialize)]
 pub struct StudioQuery {
-    /// Approval source label.
+    /// Approval source label. Omitted → [`ApprovalSource::Api`] (gated when the flag is on).
     #[serde(default)]
     pub source: Option<String>,
+    /// A previously parked approval id a human has granted.
+    #[serde(default)]
+    pub approval: Option<String>,
 }
 
 /// `POST /v1/studio/up` — the one verb (S1).
@@ -199,9 +215,12 @@ async fn up_wake(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("no instance {}", id.0)))?;
-    let dph = instance
-        .dph_total
-        .unwrap_or(cfg.vast.max_usd_per_hour_ceiling);
+    let dph = instance.dph_total.ok_or_else(|| {
+        ApiError::conflict(format!(
+            "instance {} does not publish dph_total — refusing to wake at an unknown rate",
+            id.0
+        ))
+    })?;
     let credit = api.account().await.ok().map(|a| a.credit);
 
     if !req.confirm || !req.max_usd_per_hour.is_finite() || req.max_usd_per_hour <= 0.0 {
@@ -215,6 +234,7 @@ async fn up_wake(
             dph,
             credit,
             StudioUpPath::Wake,
+            None,
         ));
     }
     if dph > req.max_usd_per_hour {
@@ -227,12 +247,22 @@ async fn up_wake(
             dph,
             credit,
             StudioUpPath::Wake,
+            None,
         ));
     }
 
-    let approval =
-        SpendApproval::confirm(Money::from_usd(dph), approval_source(&q), &cfg.vast, credit)
-            .map_err(|e| ApiError::conflict(e.to_string()))?;
+    let approval = match confirm_spend(
+        &s,
+        dph,
+        &q,
+        &cfg.vast,
+        credit,
+        format!("wake studio instance {}", id.0),
+        StudioUpPath::Wake,
+    ) {
+        Ok(a) => a,
+        Err(resp) => return Ok(*resp),
+    };
 
     let ledger = Ledger::open(&s.paths).map_err(ApiError::from)?;
     let state = Arc::clone(&s);
@@ -302,7 +332,7 @@ async fn up_rent(
                 "no recipe `{recipe_id}` — daemon seeds studio-96gb on start"
             ))
         })?;
-    let (profile_id, machine_id, launch) = match &recipe.kind {
+    let (profile_id, machine_id, mut launch) = match &recipe.kind {
         RecipeKind::VastStudio {
             profile,
             machine_id,
@@ -315,6 +345,8 @@ async fn up_rent(
         }
     };
     let machine_id = req.machine_id.or(machine_id);
+    require_studio_digest(&cfg.docker, launch.image_type)?;
+    plan_launch(&mut launch).map_err(|e| ApiError::conflict(e.to_string()))?;
 
     let api_opt = vast::vast_api();
     let credit = match api_opt.as_ref() {
@@ -333,16 +365,22 @@ async fn up_rent(
             req.max_usd_per_hour.max(0.0),
             credit,
             StudioUpPath::Rent,
+            None,
         ));
     }
 
-    let approval = SpendApproval::confirm(
-        Money::from_usd(req.max_usd_per_hour),
-        approval_source(&q),
+    let approval = match confirm_spend(
+        &s,
+        req.max_usd_per_hour,
+        &q,
         &cfg.vast,
         credit,
-    )
-    .map_err(|e| ApiError::conflict(e.to_string()))?;
+        format!("rent studio recipe `{recipe_id}`"),
+        StudioUpPath::Rent,
+    ) {
+        Ok(a) => a,
+        Err(resp) => return Ok(*resp),
+    };
 
     let api = api_opt.ok_or_else(|| {
         ApiError::new(
@@ -365,11 +403,13 @@ async fn up_rent(
         .ok_or_else(|| ApiError::not_found(format!("no profile `{profile_id}`")))?;
 
     let offer = resolve_studio_offer(
+        &s,
         api.as_ref(),
         &profile,
         machine_id,
         req.max_usd_per_hour,
         req.offer_id,
+        req.offer_id.is_some() || req.machine_id.is_some(),
     )
     .await?;
     let offer_id = offer.id;
@@ -390,6 +430,7 @@ async fn up_rent(
     let ledger = Ledger::open(&s.paths).map_err(ApiError::from)?;
     let state = Arc::clone(&s);
     let max_boot = cfg.vast.max_boot_secs;
+    let poll_min = cfg.vast.poll_min_ms;
     let recipe_id_job = recipe.id.clone();
     let job = s.jobs.spawn_with("studio.rent", move |h| async move {
         h.progress(
@@ -407,8 +448,15 @@ async fn up_rent(
         )
         .await?;
         h.progress(Some(30.0), format!("instance {} created; booting", id.0));
-        let phase =
-            apexrouter_providers::vast::watch_boot(api.as_ref(), id, max_boot, &state.tx).await?;
+        let phase = watch_boot_on_expire(
+            api.as_ref(),
+            id,
+            max_boot,
+            poll_min,
+            &state.tx,
+            WatchdogExpire::Repark,
+        )
+        .await?;
         if phase != BootPhase::Healthy {
             crate::fleet::poll_once(&state).await;
             anyhow::bail!("studio instance {} reached {phase:?}, not Healthy", id.0);
@@ -465,16 +513,17 @@ pub async fn down(State(s): State<Arc<AppState>>) -> Result<Response, ApiError> 
     let ledger = Ledger::open(&s.paths).map_err(ApiError::from)?;
     let cfg = s.cfg();
 
+    unbind_studio_lanes(&s).map_err(|e| ApiError::internal(e.to_string()))?;
+
     if let Ok(tunnels) = s.store.load_tunnels() {
         if tunnels.iter().any(|t| t.spec.instance_id == id) {
-            if let Ok(sup) = vast::require_tunnels() {
-                let _ = sup.down(id).await;
-            }
+            let sup = vast::require_tunnels()?;
+            sup.down(id).await.map_err(ApiError::from)?;
             let rest: Vec<_> = tunnels
                 .into_iter()
                 .filter(|t| t.spec.instance_id != id)
                 .collect();
-            let _ = s.store.save_tunnels(&rest);
+            s.store.save_tunnels(&rest).map_err(ApiError::from)?;
         }
     }
 
@@ -489,17 +538,16 @@ pub async fn down(State(s): State<Arc<AppState>>) -> Result<Response, ApiError> 
     .await
     .map_err(ApiError::from)?;
 
-    if let Ok(mut services) = s.store.load_services() {
-        for svc in &mut services {
-            if svc.instance_id == id {
-                svc.desired = DesiredState::Stopped;
-            }
+    let mut services = s.store.load_services().map_err(ApiError::from)?;
+    for svc in &mut services {
+        if svc.instance_id == id {
+            svc.desired = DesiredState::Stopped;
         }
-        let _ = s.store.save_services(&services);
     }
-    if let Ok(Some(mut st)) = s.store.load_studio() {
+    s.store.save_services(&services).map_err(ApiError::from)?;
+    if let Some(mut st) = s.store.load_studio().map_err(ApiError::from)? {
         st.updated_at_unix = now_unix();
-        let _ = s.store.save_studio(Some(&st));
+        s.store.save_studio(Some(&st)).map_err(ApiError::from)?;
     }
 
     crate::fleet::poll_once(&s).await;
@@ -523,14 +571,24 @@ async fn converge(
     studio: &StudioRecord,
     h: &JobHandle,
 ) -> anyhow::Result<()> {
-    let launch = launch_for(state, studio)?;
+    let mut launch = launch_for(state, studio)?;
     h.progress(
         Some(55.0),
         format!("tunnels for {} services", launch.services.len()),
     );
+    plan_launch(&mut launch)?;
     let studio = write_services_and_tunnels(state, api, studio, &launch).await?;
     h.progress(Some(80.0), "registering OpenAI lanes");
     register_openai_lanes(state, api, &studio, &launch).await?;
+    h.progress(Some(90.0), "waiting for every studio service to answer");
+    wait_for_studio_ready(
+        state,
+        &studio.service_ids,
+        Duration::from_secs(180),
+        Duration::from_millis(state.cfg().supervisor.health_interval_ms.max(500)),
+        Some(h),
+    )
+    .await?;
     let mut st = studio;
     st.updated_at_unix = now_unix();
     state.store.save_studio(Some(&st))?;
@@ -554,7 +612,7 @@ fn launch_for(state: &Arc<AppState>, studio: &StudioRecord) -> anyhow::Result<St
     Ok(StudioLaunch {
         image: state.cfg().docker.studio.clone(),
         image_type: ImageType::Studio,
-        disk_gb: 2000,
+        disk_gb: 250,
         env: Default::default(),
         onstart: "bash /app/studio.sh > /var/log/studio.log 2>&1 &".into(),
         host: "127.0.0.1".into(),
@@ -611,9 +669,11 @@ async fn write_services_and_tunnels(
             desired: DesiredState::Running,
             started_at_unix: now,
         });
-        let _ = state.tx.send(Event::ServiceChanged {
-            service: Box::new(records.last().expect("just pushed").clone()),
-        });
+        if let Some(last) = records.last() {
+            let _ = state.tx.send(Event::ServiceChanged {
+                service: Box::new(last.clone()),
+            });
+        }
     }
 
     // Replace services for this instance; keep any orphan unrelated rows.
@@ -678,37 +738,30 @@ async fn register_openai_lanes(
         if !endpoint_ids.contains(&bid) {
             endpoint_ids.push(bid.clone());
         }
-        register_backend(state, backend);
-
-        if let Some(a) = alias
+        let bound_alias = alias
             .clone()
-            .or_else(|| Alias::parse(&format!("studio-{}", spec.name)).ok())
-        {
-            if let Ok(mut routes) = state.store.load_routes() {
-                use apexrouter_protocol::{
-                    BackendSelector, ModelRoute, RetryPolicy, RouteFilter, RouteTarget, Strategy,
-                };
-                let target = RouteTarget {
-                    backend: BackendSelector::Id(bid.clone()),
-                    model: None,
-                    weight: 1,
-                };
-                if let Some(existing) = routes.routes.iter_mut().find(|r| r.alias == a) {
-                    existing.targets = vec![target];
-                    existing.strategy = Strategy::FirstHealthy;
-                } else {
-                    routes.routes.push(ModelRoute {
-                        alias: a,
-                        targets: vec![target],
-                        strategy: Strategy::FirstHealthy,
-                        filter: RouteFilter::default(),
-                        retry: RetryPolicy::default(),
-                        is_default: false,
-                        description: Some("studio OpenAI lane".into()),
-                    });
-                }
-                let _ = super::apply_routes(state, &routes);
-            }
+            .or_else(|| Alias::parse(&format!("studio-{}", spec.name)).ok());
+        state.store.put_endpoint(&EndpointRecord {
+            id: bid.clone(),
+            spec: EndpointSpec::Vast(vast_spec),
+            desired: DesiredState::Running,
+            proc: None,
+            port: Some(local),
+            log_path: None,
+            started_at_unix: now_unix(),
+            fit: spec.fit.clone(),
+            adopted: false,
+            alias_bindings: bound_alias.iter().cloned().collect(),
+        })?;
+        register_started(state, backend);
+
+        if let Some(a) = bound_alias {
+            bind_alias(state, &a, &bid).map_err(|report| {
+                anyhow::anyhow!(
+                    "binding studio alias `{a}` to `{bid}` failed: {}",
+                    render_issues(&report)
+                )
+            })?;
         }
     }
 
@@ -724,24 +777,26 @@ async fn register_openai_lanes(
 // ----------------------------------------------------------------------------------------
 
 async fn resolve_studio_offer(
+    state: &Arc<AppState>,
     api: &dyn VastApi,
     profile: &SearchProfile,
     machine_id: Option<u64>,
     max_usd: f64,
     pin_offer_id: Option<u64>,
+    explicit: bool,
 ) -> Result<apexrouter_protocol::Offer, ApiError> {
     let mut overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
-    let result = search_unified(api, profile, &overrides)
+    let mut result = search_unified(api, profile, &overrides)
         .await
         .map_err(ApiError::from)?;
-    let mut offers = result.offers;
-    if offers.is_empty() {
+    if result.offers.is_empty() {
         overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
-        let result = search_unified(api, profile, &overrides)
+        result = search_unified(api, profile, &overrides)
             .await
             .map_err(ApiError::from)?;
-        offers = result.offers;
     }
+    vast::apply_favorites(state, &mut result, explicit);
+    let mut offers = result.offers;
     // Prefer ≥40 GiB/card so 23k/32k MiB Comfy reservations fit (stock 24GB 4090s will not).
     let fat: Vec<_> = offers
         .iter()
@@ -782,12 +837,32 @@ fn studio_to_container(launch: &StudioLaunch, default_image: &str) -> ContainerL
     } else {
         launch.image.clone()
     };
+    let mut env = launch.env.clone();
+    if let Some(plan) = launch
+        .services
+        .iter()
+        .find(|s| matches!(s.routing, ServiceRouting::OpenAi { .. }))
+        .and_then(|s| s.fit.as_ref())
+    {
+        env.insert("CTX".into(), plan.ctx.to_string());
+        env.insert("PARALLEL".into(), plan.parallel.to_string());
+        env.insert("KV_TYPE".into(), plan.kv_type.as_flag().to_owned());
+        match plan.ngl {
+            NglPlan::All => {
+                env.insert("N_GPU_LAYERS".into(), "999".into());
+            }
+            NglPlan::Layers(n) => {
+                env.insert("N_GPU_LAYERS".into(), n.to_string());
+            }
+            NglPlan::Auto => {}
+        }
+    }
     ContainerLaunch {
         runtime: ContainerRuntime::LlamaCpp,
         image,
         image_type: ImageType::Studio,
         disk_gb: launch.disk_gb,
-        env: launch.env.clone(),
+        env,
         onstart: launch.onstart.clone(),
         host: launch.host.clone(),
         port: 8000,
@@ -799,15 +874,237 @@ fn studio_to_container(launch: &StudioLaunch, default_image: &str) -> ContainerL
 // helpers
 // ----------------------------------------------------------------------------------------
 
-fn approval_source(q: &StudioQuery) -> ApprovalSource {
-    match q.source.as_deref() {
-        Some("mcp") => ApprovalSource::Mcp {
-            human_cleared: false,
-        },
-        Some("web_ui") | Some("web") => ApprovalSource::WebUi,
-        Some("api") => ApprovalSource::Api,
-        Some("slint") => ApprovalSource::SlintUi,
-        _ => ApprovalSource::Cli,
+/// Drop `studio-*` aliases and stop accepting on studio backends.
+///
+/// Called on park, destroy, forget, and startup when `studio.json` is empty (audit F004).
+pub(crate) fn unbind_studio_lanes(state: &Arc<AppState>) -> anyhow::Result<()> {
+    let mut file = state.store.load_routes()?;
+    let before = file.routes.len();
+    file.routes
+        .retain(|r| !r.alias.as_str().starts_with("studio-"));
+    if file.routes.len() != before {
+        if let Err(report) = apply_routes(state, &file) {
+            // A leftover route may not compile (empty targets, dangling id). Still persist
+            // the drop so a ghost `studio-*` alias cannot survive a failed compile.
+            state.store.save_routes(&file)?;
+            tracing::warn!(
+                error = %render_issues(&report),
+                "unbound studio-* routes but the remaining table did not compile"
+            );
+        }
+    }
+    if let Ok(Some(studio)) = state.store.load_studio() {
+        for id in &studio.endpoint_ids {
+            if let Some(live) = state.router.registry().get(id) {
+                live.accepting.store(false, Ordering::Release);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// If this instance is the recorded studio box, unbind lanes and clear `studio.json`.
+pub(crate) fn teardown_if_instance(state: &Arc<AppState>, id: InstanceId) -> Result<(), ApiError> {
+    let Some(studio) = state.store.load_studio().map_err(ApiError::from)? else {
+        drop_orphan_studio_routes(state).map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(());
+    };
+    if studio.instance_id != id {
+        return Ok(());
+    }
+    unbind_studio_lanes(state).map_err(|e| ApiError::internal(e.to_string()))?;
+    if let Ok(mut services) = state.store.load_services() {
+        services.retain(|s| s.instance_id != id);
+        state
+            .store
+            .save_services(&services)
+            .map_err(ApiError::from)?;
+    }
+    state.store.save_studio(None).map_err(ApiError::from)?;
+    let _ = state.tx.send(Event::StudioChanged { studio: None });
+    Ok(())
+}
+
+/// Startup: empty `studio.json` must not keep ghost `studio-*` routes.
+pub(crate) fn drop_orphan_studio_routes(state: &Arc<AppState>) -> anyhow::Result<()> {
+    if state.store.load_studio()?.is_some() {
+        return Ok(());
+    }
+    unbind_studio_lanes(state)
+}
+
+/// S5: services that name 8811/8812 keep those ports. A stranger holding one is a
+/// loud fail, never a silent remap (audit F031).
+pub(crate) fn studio_port_conflicts(state: &Arc<AppState>) -> anyhow::Result<Vec<(u16, String)>> {
+    use apexrouter_core::proc::port_free;
+    use apexrouter_protocol::is_studio_reserved_port;
+    let services = state.store.load_services()?;
+    let tunnels = state.store.load_tunnels().unwrap_or_default();
+    let mut conflicts = Vec::new();
+    for svc in services {
+        if !is_studio_reserved_port(svc.local_port) {
+            continue;
+        }
+        if port_free(svc.local_port) {
+            continue;
+        }
+        let ours = tunnels
+            .iter()
+            .any(|t| t.spec.local_port == svc.local_port && t.up && t.proc.is_some());
+        if !ours {
+            conflicts.push((
+                svc.local_port,
+                format!(
+                    "studio port {} for `{}` is held by a stranger — will not remap",
+                    svc.local_port, svc.name
+                ),
+            ));
+        }
+    }
+    Ok(conflicts)
+}
+
+fn require_studio_digest(
+    docker: &apexrouter_core::config::DockerCfg,
+    image_type: ImageType,
+) -> Result<(), ApiError> {
+    if image_type != ImageType::Studio {
+        return Ok(());
+    }
+    if docker.studio_digest.trim().is_empty() {
+        return Err(ApiError::conflict(format!(
+            "studio image `{}` has no pinned [docker] studio_digest — refusing to rent an \
+             unpublished tag (a 401 pull still bills the box)",
+            docker.studio
+        )));
+    }
+    Ok(())
+}
+
+fn plan_launch(launch: &mut StudioLaunch) -> anyhow::Result<()> {
+    plan_openai_services(
+        &mut launch.services,
+        &studio_96gb_device_caps(),
+        DEFAULT_STUDIO_HEADROOM_MB,
+        QWEN36_27B_Q5_WEIGHTS_BYTES,
+        &qwen36_27b_q5_meta(),
+    )?;
+    Ok(())
+}
+
+/// S8: the job is not 100% until every service answers. No-progress deadline; never destroys.
+async fn wait_for_studio_ready(
+    state: &Arc<AppState>,
+    service_ids: &[ServiceId],
+    idle: Duration,
+    poll: Duration,
+    h: Option<&JobHandle>,
+) -> anyhow::Result<()> {
+    if service_ids.is_empty() {
+        return Ok(());
+    }
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+    let mut last: HashMap<ServiceId, ServiceLiveness> = HashMap::new();
+    let mut last_progress = Instant::now();
+    loop {
+        let _ = crate::svc_prober::probe_round(state, &http).await;
+        let mut all_ready = true;
+        for id in service_ids {
+            let live = state
+                .service_status
+                .get(id)
+                .map(|s| s.liveness)
+                .unwrap_or(ServiceLiveness::Unknown);
+            if liveness_progress(last.get(id), &live) {
+                last_progress = Instant::now();
+                if let Some(h) = h {
+                    h.progress(Some(92.0), format!("service `{id}` → {live:?}"));
+                }
+            }
+            last.insert(id.clone(), live.clone());
+            if !service_has_answered(&live) {
+                all_ready = false;
+            }
+        }
+        if all_ready {
+            return Ok(());
+        }
+        if last_progress.elapsed() >= idle {
+            anyhow::bail!(
+                "studio readiness barrier: no progress for {}s (last {:?}) — box is still \
+                 billing; park or wait, do not destroy",
+                idle.as_secs(),
+                last
+            );
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+fn service_has_answered(l: &ServiceLiveness) -> bool {
+    matches!(
+        l,
+        ServiceLiveness::Ready | ServiceLiveness::ExceedsReservation { .. }
+    )
+}
+
+fn liveness_progress(prev: Option<&ServiceLiveness>, now: &ServiceLiveness) -> bool {
+    match prev {
+        None => !matches!(now, ServiceLiveness::Unknown),
+        Some(p) => p != now,
+    }
+}
+
+fn approval_source(s: &Arc<AppState>, q: &StudioQuery) -> ApprovalSource {
+    vast::approval_source_from_params(s, q.source.as_deref(), q.approval.as_deref())
+}
+
+/// Run the money gate. A human-gate refusal parks an approval the operator can grant.
+fn confirm_spend(
+    s: &Arc<AppState>,
+    usd: f64,
+    q: &StudioQuery,
+    vast_cfg: &apexrouter_core::config::VastCfg,
+    credit: Option<f64>,
+    what: String,
+    path: StudioUpPath,
+) -> Result<SpendApproval, Box<Response>> {
+    match SpendApproval::confirm(
+        Money::from_usd(usd),
+        approval_source(s, q),
+        vast_cfg,
+        credit,
+    ) {
+        Ok(a) => Ok(a),
+        Err(e) => {
+            let (kind, pending) = match &e {
+                ApprovalError::AboveCeiling { .. } => ("above_ceiling", None),
+                ApprovalError::InsufficientCredit { .. } => ("insufficient_credit", None),
+                ApprovalError::HumanConfirmationRequired { pending } => {
+                    vast::park_pending_approval(
+                        s,
+                        *pending,
+                        what,
+                        usd,
+                        credit,
+                        q.source.as_deref().unwrap_or("api"),
+                    );
+                    ("approval_required", Some(*pending))
+                }
+            };
+            Err(Box::new(refuse_money(
+                kind,
+                e.to_string(),
+                usd,
+                credit,
+                path,
+                pending,
+            )))
+        }
     }
 }
 
@@ -817,6 +1114,7 @@ fn refuse_money(
     dph: f64,
     credit: Option<f64>,
     path: StudioUpPath,
+    pending: Option<JobId>,
 ) -> Response {
     (
         StatusCode::CONFLICT,
@@ -825,6 +1123,7 @@ fn refuse_money(
                 "kind": kind,
                 "message": message,
                 "param": "confirm",
+                "code": pending.map(|p| p.to_string()),
             },
             "path": path,
             "dph_total": dph,
@@ -849,7 +1148,7 @@ mod tests {
         let launch = StudioLaunch {
             image: "ghcr.io/buckster123/vastai-studio:cu128".into(),
             image_type: ImageType::Studio,
-            disk_gb: 2000,
+            disk_gb: 250,
             env: Default::default(),
             onstart: "bash /app/studio.sh &".into(),
             host: "127.0.0.1".into(),
@@ -864,10 +1163,277 @@ mod tests {
     }
 
     #[test]
+    fn omitted_studio_source_is_api_not_cli() {
+        assert_eq!(vast::parse_approval_source(None), ApprovalSource::Api);
+        assert_eq!(
+            vast::parse_approval_source(Some("web")),
+            ApprovalSource::Api
+        );
+        assert_eq!(
+            vast::parse_approval_source(Some("cli")),
+            ApprovalSource::Cli
+        );
+    }
+
+    #[test]
     fn default_recipe_id_parses() {
         assert_eq!(
             RecipeId::parse(DEFAULT_RECIPE).unwrap().as_str(),
             "studio-96gb"
         );
+    }
+
+    #[test]
+    fn unpublished_studio_image_is_refused() {
+        let docker = apexrouter_core::config::DockerCfg::default();
+        let err = require_studio_digest(&docker, ImageType::Studio).expect_err("empty digest");
+        assert!(
+            err.body.message.contains("studio_digest"),
+            "{}",
+            err.body.message
+        );
+        let mut pinned = docker;
+        pinned.studio_digest = "sha256:abc".into();
+        require_studio_digest(&pinned, ImageType::Studio).expect("pinned");
+    }
+
+    #[test]
+    fn barrier_counts_http_answers_and_vram_alerts_as_ready() {
+        assert!(service_has_answered(&ServiceLiveness::Ready));
+        assert!(service_has_answered(&ServiceLiveness::ExceedsReservation {
+            observed_mb: 24_000,
+            reserved_mb: 23_000,
+        }));
+        assert!(!service_has_answered(&ServiceLiveness::Unknown));
+        assert!(!service_has_answered(&ServiceLiveness::Starting {
+            detail: None
+        }));
+        assert!(liveness_progress(
+            Some(&ServiceLiveness::Starting {
+                detail: Some("connection refused".into())
+            }),
+            &ServiceLiveness::Starting {
+                detail: Some("http 503".into())
+            }
+        ));
+        assert!(!liveness_progress(
+            Some(&ServiceLiveness::Starting {
+                detail: Some("connection refused".into())
+            }),
+            &ServiceLiveness::Starting {
+                detail: Some("connection refused".into())
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn empty_studio_json_drops_ghost_studio_routes() {
+        use crate::api::testkit::{app, test_config};
+        use apexrouter_protocol::{
+            BackendSelector, ModelRoute, RetryPolicy, RouteFile, RouteFilter, RouteTarget, Strategy,
+        };
+        let state = app(test_config());
+        let file = RouteFile {
+            schema_version: 1,
+            default_alias: Alias::parse("auto").expect("alias"),
+            routes: vec![ModelRoute {
+                alias: Alias::parse("studio-llm").expect("alias"),
+                targets: vec![RouteTarget {
+                    backend: BackendSelector::Id(BackendId::parse("vast-1").expect("id")),
+                    model: None,
+                    weight: 1,
+                }],
+                strategy: Strategy::FirstHealthy,
+                filter: RouteFilter::default(),
+                retry: RetryPolicy::default(),
+                is_default: false,
+                description: None,
+            }],
+        };
+        state.store.save_routes(&file).expect("save");
+        drop_orphan_studio_routes(&state).expect("drop");
+        let kept = state.store.load_routes().expect("load");
+        assert!(
+            kept.routes
+                .iter()
+                .all(|r| !r.alias.as_str().starts_with("studio-")),
+            "{:?}",
+            kept.routes
+        );
+    }
+
+    #[tokio::test]
+    async fn unpublished_studio_image_is_409_before_any_vast_call() {
+        use crate::api::testkit::{app, test_config};
+        let state = app(test_config());
+        let app = axum::Router::new()
+            .merge(super::router())
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let res = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/studio/up"))
+            .json(&serde_json::json!({
+                "confirm": true,
+                "max_usd_per_hour": 1.20
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 409, "unpublished tag must not reach rent");
+        let body: serde_json::Value = res.json().await.expect("json");
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("studio_digest"),
+            "digest refuse must name the pin: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_barrier_fails_on_idle_and_does_not_destroy() {
+        use crate::api::testkit::{app, test_config};
+        let state = app(test_config());
+        let err = wait_for_studio_ready(
+            &state,
+            &[ServiceId::parse("studio-llm").expect("id")],
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            None,
+        )
+        .await
+        .expect_err("idle");
+        assert!(err.to_string().contains("do not destroy"), "{err}");
+        assert!(
+            state.store.load_studio().expect("studio").is_none(),
+            "barrier must not invent a studio record"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skulled_cheapest_offer_is_dropped_unless_explicitly_pinned() {
+        use crate::api::testkit::{app, test_config};
+        use apexrouter_protocol::{FavoriteHost, FavoriteVerdict, Offer, OfferSearchResult};
+        let state = app(test_config());
+        state
+            .store
+            .save_favorites(&[FavoriteHost {
+                machine_id: 999,
+                verdict: FavoriteVerdict::Skull,
+                note: Some("containerd".into()),
+                gpu_name: None,
+                geolocation: None,
+                added_at_unix: 0,
+            }])
+            .expect("favorites");
+        let skull = Offer {
+            id: 1,
+            ask_contract_id: None,
+            machine_id: Some(999),
+            gpu_name: "RTX 4090".into(),
+            num_gpus: 2,
+            gpu_ram: 48_000,
+            gpu_total_ram: 96_000,
+            dph_total: 0.10,
+            dph_base: None,
+            storage_cost: None,
+            inet_down_cost: None,
+            inet_up_cost: None,
+            cpu_ram: None,
+            cpu_cores_effective: None,
+            cpu_name: None,
+            mobo_name: None,
+            host_id: None,
+            disk_space: None,
+            cuda_max_good: None,
+            driver_version: None,
+            geolocation: None,
+            inet_down: None,
+            inet_up: None,
+            reliability2: None,
+            direct_port_count: None,
+            static_ip: None,
+            rented: None,
+            rentable: None,
+            dlperf: None,
+            dlperf_per_dphtotal: None,
+            duration: None,
+            end_date: None,
+            extra: serde_json::Map::new(),
+        };
+        let other = Offer {
+            id: 2,
+            machine_id: Some(140_330),
+            dph_total: 1.20,
+            ..skull.clone()
+        };
+        let mut anon = OfferSearchResult {
+            offers: vec![skull.clone(), other.clone()],
+            relaxations: vec![],
+            queried_at_unix: 0,
+            gpu_name_vocabulary: vec![],
+        };
+        vast::apply_favorites(&state, &mut anon, false);
+        assert_eq!(
+            anon.offers.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![2],
+            "anonymous studio rent must drop the skull even when it is cheapest"
+        );
+        let mut pinned = OfferSearchResult {
+            offers: vec![skull, other],
+            relaxations: vec![],
+            queried_at_unix: 0,
+            gpu_name_vocabulary: vec![],
+        };
+        vast::apply_favorites(&state, &mut pinned, true);
+        assert_eq!(
+            pinned.offers.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![1, 2],
+            "an explicit pin keeps the skull and warns"
+        );
+        assert!(
+            pinned
+                .relaxations
+                .iter()
+                .any(|r| r.contains("burned") && r.contains("999")),
+            "{:?}",
+            pinned.relaxations
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stranger_on_a_studio_port_is_a_conflict_not_a_remap() {
+        use crate::api::testkit::{app, test_config};
+        use apexrouter_protocol::{ServiceHealthProbe, ServiceRecord, STUDIO_IMAGE_PORT};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", STUDIO_IMAGE_PORT))
+            .await
+            .expect("bind 8812");
+        let state = app(test_config());
+        state
+            .store
+            .save_services(&[ServiceRecord {
+                id: ServiceId::parse("studio-image").expect("id"),
+                instance_id: InstanceId(1),
+                name: "image".into(),
+                runtime: ServiceRuntime::ComfyUi,
+                remote_port: 8189,
+                local_port: STUDIO_IMAGE_PORT,
+                health: ServiceHealthProbe::ComfySystemStats,
+                devices: vec!["1".into()],
+                reserved_mb: 32_000,
+                desired: DesiredState::Running,
+                started_at_unix: 0,
+            }])
+            .expect("save");
+        let conflicts = studio_port_conflicts(&state).expect("check");
+        assert!(
+            conflicts.iter().any(|(p, _)| *p == STUDIO_IMAGE_PORT),
+            "{conflicts:?}"
+        );
+        drop(listener);
     }
 }

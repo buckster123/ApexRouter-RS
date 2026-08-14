@@ -495,6 +495,9 @@ pub enum LedgerState {
     /// Stopped on purpose: GPUs released, disk held and **still billing** storage. A parked
     /// instance stays in `Ledger::active()` — parking is not forgetting.
     Parked,
+    /// A wake was issued. Written **before** the `target_state: running` PUT, so a crash
+    /// between the intent and the billing call is visible (audit F013).
+    WakeRequested,
 }
 
 /// A remembered verdict on a physical host.
@@ -806,6 +809,8 @@ mod tests {
             LedgerState::Destroyed,
             LedgerState::OrphanSuspect,
             LedgerState::Reconciled,
+            LedgerState::Parked,
+            LedgerState::WakeRequested,
         ] {
             let j = serde_json::to_string(&st).expect("ser");
             assert_eq!(serde_json::from_str::<LedgerState>(&j).expect("de"), st);

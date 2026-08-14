@@ -77,6 +77,19 @@ pub async fn watch_boot(
     watch_boot_every(api, id, max_secs, DEFAULT_POLL_MIN_MS, tx).await
 }
 
+/// What the watchdog does when the boot budget expires.
+///
+/// Ordinary rent uses [`WatchdogExpire::Destroy`] (D10: a wedged create still bills).
+/// Studio uses [`WatchdogExpire::Repark`] — S9 forbids auto-destroy of a paid studio box
+/// (audit F014).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WatchdogExpire {
+    /// `api.destroy` — the published [`watch_boot`] path.
+    Destroy,
+    /// `set_target_state(false)` — GPUs off, disk held. Studio only.
+    Repark,
+}
+
 /// [`watch_boot`] with the operator's configured `[providers.vast] poll_min_ms`.
 ///
 /// This is the form the daemon uses; [`watch_boot`] is the published signature and delegates
@@ -87,6 +100,20 @@ pub async fn watch_boot_every(
     max_secs: u64,
     poll_min_ms: u64,
     tx: &broadcast::Sender<Event>,
+) -> Result<BootPhase> {
+    watch_boot_on_expire(api, id, max_secs, poll_min_ms, tx, WatchdogExpire::Destroy).await
+}
+
+/// [`watch_boot_every`] with an explicit expire policy.
+///
+/// Studio must pass [`WatchdogExpire::Repark`]. Everyone else keeps Destroy.
+pub async fn watch_boot_on_expire(
+    api: &dyn VastApi,
+    id: InstanceId,
+    max_secs: u64,
+    poll_min_ms: u64,
+    tx: &broadcast::Sender<Event>,
+    on_expire: WatchdogExpire,
 ) -> Result<BootPhase> {
     let poll = Duration::from_millis(poll_min_ms.max(POLL_FLOOR_MS));
     let deadline = Instant::now() + Duration::from_secs(max_secs);
@@ -155,6 +182,7 @@ pub async fn watch_boot_every(
                                          progress: {now}"
                                     ),
                                     tx,
+                                    on_expire,
                                 )
                                 .await;
                             }
@@ -193,29 +221,54 @@ pub async fn watch_boot_every(
         }
 
         if Instant::now() >= deadline {
-            return expire(api, id, format!("not healthy after {max_secs}s"), tx).await;
+            return expire(
+                api,
+                id,
+                format!("not healthy after {max_secs}s"),
+                tx,
+                on_expire,
+            )
+            .await;
         }
     }
 }
 
 /// The watchdog gave up — deadline expired, or the host repeated the same fatal status
-/// while the boot made no progress. Destroy the instance and say so loudly.
+/// while the boot made no progress.
 ///
-/// A destroy that fails is the one case where software cannot stop the meter, so it is a
-/// `Critical` alert carrying the literal command a human has to run.
+/// [`WatchdogExpire::Destroy`] stops the meter. A destroy that fails is the one case
+/// where software cannot stop it, so that is a `Critical` alert carrying the command a
+/// human has to run. [`WatchdogExpire::Repark`] releases the GPUs and keeps the disk
+/// (studio / S9).
 async fn expire(
     api: &dyn VastApi,
     id: InstanceId,
     why: String,
     tx: &broadcast::Sender<Event>,
+    on_expire: WatchdogExpire,
 ) -> Result<BootPhase> {
+    let reason = match on_expire {
+        WatchdogExpire::Destroy => expire_destroy(api, id, &why, tx).await,
+        WatchdogExpire::Repark => expire_repark(api, id, &why, tx).await,
+    };
+
+    let phase = BootPhase::Failed { reason };
+    emit_phase(tx, id, &phase, None);
+    Ok(phase)
+}
+
+async fn expire_destroy(
+    api: &dyn VastApi,
+    id: InstanceId,
+    why: &str,
+    tx: &broadcast::Sender<Event>,
+) -> String {
     tracing::warn!(
         instance = id.0,
         why,
         "boot watchdog expired; destroying the instance so it stops billing"
     );
-
-    let reason = match api.destroy(id).await {
+    match api.destroy(id).await {
         Ok(()) => {
             let _ = tx.send(Event::Alert {
                 level: AlertLevel::Serious,
@@ -244,11 +297,54 @@ async fn expire(
                  still be billing"
             )
         }
-    };
+    }
+}
 
-    let phase = BootPhase::Failed { reason };
-    emit_phase(tx, id, &phase, None);
-    Ok(phase)
+async fn expire_repark(
+    api: &dyn VastApi,
+    id: InstanceId,
+    why: &str,
+    tx: &broadcast::Sender<Event>,
+) -> String {
+    tracing::warn!(
+        instance = id.0,
+        why,
+        "boot watchdog expired; re-parking so the GPUs stop billing (studio must not auto-destroy)"
+    );
+    match api.set_target_state(id, false).await {
+        Ok(()) => {
+            let _ = tx.send(Event::Alert {
+                level: AlertLevel::Serious,
+                message: format!(
+                    "vast instance {} never became healthy ({why}) and was parked — \
+                     disk is still held; destroy it by hand if you mean to stop storage billing",
+                    id.0
+                ),
+                action: Some(format!("apexrouter vast destroy {} --yes", id.0)),
+                id: format!("vast.watchdog.{}", id.0),
+            });
+            format!("boot watchdog: {why}; the instance was parked")
+        }
+        Err(e) => {
+            let _ = tx.send(Event::Alert {
+                level: AlertLevel::Critical,
+                message: format!(
+                    "vast instance {} is wedged and the re-park call FAILED ({e}) — \
+                     it may start billing when GPUs free up",
+                    id.0
+                ),
+                action: Some(format!(
+                    "apexrouter vast park {0} ; apexrouter vast destroy {0} --yes",
+                    id.0
+                )),
+                id: format!("vast.watchdog.{}", id.0),
+            });
+            format!(
+                "boot watchdog: {why} and the re-park call failed ({e}); the instance may \
+                 still be armed"
+            )
+        }
+    }
 }
 
 /// Broadcast one boot transition. Best effort: nobody listening is not an error.
@@ -406,6 +502,28 @@ mod tests {
             })
             .collect();
         assert_eq!(levels, vec![AlertLevel::Serious]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_studio_watchdog_re_parks_instead_of_destroying() {
+        let api = MockVast::new().stuck(Some("created"));
+        let (tx, _rx) = channel();
+
+        let phase =
+            watch_boot_on_expire(&api, InstanceId(7), 30, 5_000, &tx, WatchdogExpire::Repark)
+                .await
+                .expect("watch");
+
+        match &phase {
+            BootPhase::Failed { reason } => {
+                assert!(reason.contains("watchdog"), "{reason}");
+                assert!(reason.contains("parked"), "{reason}");
+                assert!(!reason.contains("destroyed"), "{reason}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(!api.destroyed(), "S9: studio must not auto-destroy");
+        assert_eq!(api.set_state_calls(), vec![false], "GPUs released");
     }
 
     #[tokio::test(start_paused = true)]

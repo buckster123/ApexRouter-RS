@@ -660,6 +660,9 @@ pub fn default_studio_recipe(studio_image: &str) -> Recipe {
                     // is for CN hosts only (GFW workaround); mainland is often cheaper but rare.
                     ("MODEL_SOURCE".into(), "hf".into()),
                     ("STUDIO_SERVICES".into(), "llm video image".into()),
+                    // studio.sh `start_llm` dies without these (`:?` guards).
+                    ("MODEL_REPO".into(), "unsloth/Qwen3.6-27B-GGUF".into()),
+                    ("MODEL_QUANT".into(), "UD-Q5_K_XL".into()),
                 ]),
                 onstart: "bash /app/studio.sh > /var/log/studio.log 2>&1 &".into(),
                 host: "127.0.0.1".into(),
@@ -1757,6 +1760,14 @@ mod tests {
                 assert_eq!(*machine_id, Some(140_330));
                 assert_eq!(launch.services.len(), 3);
                 assert_eq!(launch.image, image);
+                assert_eq!(
+                    launch.env.get("MODEL_REPO").map(String::as_str),
+                    Some("unsloth/Qwen3.6-27B-GGUF")
+                );
+                assert_eq!(
+                    launch.env.get("MODEL_QUANT").map(String::as_str),
+                    Some("UD-Q5_K_XL")
+                );
             }
             other => panic!("expected VastStudio, got {other:?}"),
         }

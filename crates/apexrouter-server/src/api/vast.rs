@@ -342,7 +342,7 @@ pub async fn search_offers(
 /// relists at the lowest price (GARDEN-RUNS.md, ☠ offer 45761361). When the operator
 /// *named* an offer or pinned a machine, nothing is dropped: their explicit choice wins,
 /// with the verdict echoed as a warning banner instead.
-fn apply_favorites(s: &Arc<AppState>, result: &mut OfferSearchResult, explicit: bool) {
+pub(crate) fn apply_favorites(s: &Arc<AppState>, result: &mut OfferSearchResult, explicit: bool) {
     let favorites = s.store.load_favorites().unwrap_or_default();
     let burned: HashMap<u64, &FavoriteHost> = favorites
         .iter()
@@ -553,12 +553,26 @@ pub async fn forget_instance(
             .into_response());
     }
     let api = require_vast()?;
-    if let Ok(Some(_)) = api.instance(id).await {
-        return Err(ApiError::conflict(format!(
-            "instance {} is still on the live fleet — destroy it first if you mean to stop \
-             billing, do not forget a live box",
-            id.0
-        )));
+    match api.instance(id).await {
+        Ok(Some(_)) => {
+            return Err(ApiError::conflict(format!(
+                "instance {} is still on the live fleet — destroy it first if you mean to stop \
+                 billing, do not forget a live box",
+                id.0
+            )));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "vast_unreachable",
+                format!(
+                    "cannot forget instance {}: vast did not answer ({e}) — a timeout is \
+                     not evidence the box is gone",
+                    id.0
+                ),
+            ));
+        }
     }
     let ledger = Ledger::open(&s.paths).map_err(ApiError::from)?;
     ledger
@@ -571,6 +585,7 @@ pub async fn forget_instance(
             ),
         )
         .map_err(ApiError::from)?;
+    crate::api::studio::teardown_if_instance(&s, id)?;
     Ok(Json(serde_json::json!({
         "instance_id": id,
         "forgotten": true,
@@ -642,7 +657,20 @@ pub async fn rent(
                 ApprovalError::HumanConfirmationRequired { pending } => {
                     // Park it where `GET /v1/approvals` and `apexrouter approvals grant`
                     // will find it, so the agent's caller has something to act on.
-                    write_approval(&s, *pending, &req, credit, &q);
+                    park_pending_approval(
+                        &s,
+                        *pending,
+                        match (req.offer_id, req.profile.as_ref()) {
+                            (Some(offer), _) => format!("rent vast.ai offer {offer}"),
+                            (None, Some(p)) => {
+                                format!("rent the cheapest offer matching profile `{p}`")
+                            }
+                            (None, None) => "rent a vast.ai instance".to_owned(),
+                        },
+                        req.max_usd_per_hour,
+                        credit,
+                        q.source.as_deref().unwrap_or("api"),
+                    );
                     ("approval_required", Some(*pending))
                 }
             };
@@ -839,6 +867,8 @@ pub async fn destroy(
     )
     .await
     .map_err(ApiError::from)?;
+
+    crate::api::studio::teardown_if_instance(&s, id)?;
 
     let fleet = api.instances().await.unwrap_or_default();
     let credit = api.account().await.ok().map(|a| a.credit);
@@ -1113,9 +1143,12 @@ pub async fn wake_instance(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("no instance {}", id.0)).with_param("id"))?;
-    let dph = instance
-        .dph_total
-        .unwrap_or(cfg.vast.max_usd_per_hour_ceiling);
+    let dph = instance.dph_total.ok_or_else(|| {
+        ApiError::conflict(format!(
+            "instance {} does not publish dph_total — refusing to wake at an unknown rate",
+            id.0
+        ))
+    })?;
     let credit = api.account().await.ok().map(|a| a.credit);
 
     if !c.confirm.unwrap_or(false) {
@@ -1452,26 +1485,9 @@ fn parse_instance(raw: &str) -> Result<InstanceId, ApiError> {
     })
 }
 
-/// Which surface asked, from `?source=` and an optional granted approval id.
-///
-/// A granted `?approval=` always clears the human gate (MCP or otherwise). `source=mcp`
-/// without a grant is an uncleared agent. Human surfaces (`cli` / `web_ui` / `slint_ui`)
-/// pass the gate when named; a bare call is [`ApprovalSource::Api`] and is **gated** when
-/// `require_human_confirm` is on — that is what stops an agent from omitting `?source=mcp`
-/// and walking through the same HTTP route as the CLI.
-fn approval_source(s: &Arc<AppState>, q: &RentQuery) -> ApprovalSource {
-    let granted = q
-        .approval
-        .as_deref()
-        .and_then(|a| a.parse::<ulid::Ulid>().ok())
-        .map(JobId)
-        .is_some_and(|id| approval_granted(s, id));
-    if granted {
-        return ApprovalSource::Mcp {
-            human_cleared: true,
-        };
-    }
-    match q.source.as_deref().map(str::trim) {
+/// Parse `?source=` with no grant. A bare / unknown label is [`ApprovalSource::Api`].
+pub(crate) fn parse_approval_source(source: Option<&str>) -> ApprovalSource {
+    match source.map(str::trim) {
         Some("cli") => ApprovalSource::Cli,
         Some("web_ui") => ApprovalSource::WebUi,
         Some("slint_ui") => ApprovalSource::SlintUi,
@@ -1480,6 +1496,34 @@ fn approval_source(s: &Arc<AppState>, q: &RentQuery) -> ApprovalSource {
         },
         _ => ApprovalSource::Api,
     }
+}
+
+/// Which surface asked, from `?source=` and an optional granted approval id.
+///
+/// A granted `?approval=` always clears the human gate (MCP or otherwise). `source=mcp`
+/// without a grant is an uncleared agent. Human surfaces (`cli` / `web_ui` / `slint_ui`)
+/// pass the gate when named; a bare call is [`ApprovalSource::Api`] and is **gated** when
+/// `require_human_confirm` is on — that is what stops an agent from omitting `?source=mcp`
+/// and walking through the same HTTP route as the CLI.
+pub(crate) fn approval_source_from_params(
+    s: &Arc<AppState>,
+    source: Option<&str>,
+    approval: Option<&str>,
+) -> ApprovalSource {
+    let granted = approval
+        .and_then(|a| a.parse::<ulid::Ulid>().ok())
+        .map(JobId)
+        .is_some_and(|id| approval_granted(s, id));
+    if granted {
+        return ApprovalSource::Mcp {
+            human_cleared: true,
+        };
+    }
+    parse_approval_source(source)
+}
+
+fn approval_source(s: &Arc<AppState>, q: &RentQuery) -> ApprovalSource {
+    approval_source_from_params(s, q.source.as_deref(), q.approval.as_deref())
 }
 
 /// Build the `409` body: a normal error envelope, plus the numbers behind it.
@@ -1536,25 +1580,22 @@ fn refuse_rent(
 }
 
 /// Park a pending approval where a human can grant it.
-fn write_approval(
+pub(crate) fn park_pending_approval(
     s: &Arc<AppState>,
     pending: JobId,
-    req: &RentRequest,
+    what: String,
+    max_usd_per_hour: f64,
     credit: Option<f64>,
-    q: &RentQuery,
+    source: &str,
 ) {
     let record = ApprovalRequest {
         id: pending,
-        what: match (req.offer_id, req.profile.as_ref()) {
-            (Some(offer), _) => format!("rent vast.ai offer {offer}"),
-            (None, Some(p)) => format!("rent the cheapest offer matching profile `{p}`"),
-            (None, None) => "rent a vast.ai instance".to_owned(),
-        },
-        max_usd_per_hour: req.max_usd_per_hour,
-        est_total_usd: req.max_usd_per_hour * PREVIEW_HOURS,
+        what,
+        max_usd_per_hour,
+        est_total_usd: max_usd_per_hour * PREVIEW_HOURS,
         credit,
         requested_at_unix: now_unix(),
-        source: q.source.clone().unwrap_or_else(|| "api".to_owned()),
+        source: source.to_owned(),
     };
     let path = s.paths.approvals_dir().join(format!("{pending}.json"));
     if let Err(e) = s.store.write_json(&path, &record) {
@@ -1714,9 +1755,17 @@ mod tests {
     /// **`create` and `destroy` panic**: this unit's tests must be structurally unable to
     /// reach a billing call, and a counter that is merely asserted to be zero would not
     /// prove that. Anything that would spend money fails the test loudly instead.
+    #[derive(Clone, Copy)]
+    enum InstanceLookup {
+        Gone,
+        Live,
+        Fail,
+    }
+
     struct FakeVast {
         credit: f64,
         account_calls: Arc<AtomicUsize>,
+        lookup: InstanceLookup,
     }
 
     impl FakeVast {
@@ -1724,7 +1773,18 @@ mod tests {
             FakeVast {
                 credit,
                 account_calls: Arc::new(AtomicUsize::new(0)),
+                lookup: InstanceLookup::Gone,
             }
+        }
+
+        fn live(mut self) -> FakeVast {
+            self.lookup = InstanceLookup::Live;
+            self
+        }
+
+        fn failing(mut self) -> FakeVast {
+            self.lookup = InstanceLookup::Fail;
+            self
         }
     }
 
@@ -1799,13 +1859,29 @@ mod tests {
 
         fn instance<'life0, 'async_trait>(
             &'life0 self,
-            _id: InstanceId,
+            id: InstanceId,
         ) -> Pin<Box<dyn Future<Output = CoreResult<Option<VastInstance>>> + Send + 'async_trait>>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async move { Ok(None) })
+            let lookup = self.lookup;
+            Box::pin(async move {
+                match lookup {
+                    InstanceLookup::Gone => Ok(None),
+                    InstanceLookup::Live => Ok(Some(
+                        serde_json::from_value(serde_json::json!({
+                            "id": id.0,
+                            "actual_status": "running",
+                            "dph_total": 0.30
+                        }))
+                        .expect("stub instance"),
+                    )),
+                    InstanceLookup::Fail => Err(apexrouter_core::error::Error::Other(
+                        "vast timed out".to_owned(),
+                    )),
+                }
+            })
         }
 
         fn set_target_state<'life0, 'async_trait>(
@@ -2239,5 +2315,173 @@ mod tests {
         // Neither yet: the caller renders "not up yet", not a panic.
         let bare: VastInstance = serde_json::from_str(r#"{"id": 1}"#).expect("de");
         assert_eq!(ssh_target(&bare), None);
+    }
+
+    #[test]
+    fn a_bare_source_is_api_not_cli() {
+        assert_eq!(parse_approval_source(None), ApprovalSource::Api);
+        assert_eq!(parse_approval_source(Some("")), ApprovalSource::Api);
+        assert_eq!(parse_approval_source(Some("web")), ApprovalSource::Api);
+        assert_eq!(parse_approval_source(Some("slint")), ApprovalSource::Api);
+        assert_eq!(parse_approval_source(Some("cli")), ApprovalSource::Cli);
+        assert_eq!(parse_approval_source(Some("web_ui")), ApprovalSource::WebUi);
+    }
+
+    fn seed_active(state: &Arc<AppState>, id: u64) {
+        let ledger = Ledger::open(&state.paths).expect("ledger");
+        ledger
+            .append(&apexrouter_protocol::LedgerRow {
+                seq: 0,
+                at_unix: 1_785_412_331,
+                instance_id: Some(InstanceId(id)),
+                state: apexrouter_protocol::LedgerState::Confirmed,
+                offer_id: Some(1),
+                profile: None,
+                gpu: None,
+                num_gpus: None,
+                dph: Some(0.30),
+                approved_max_dph: Some(0.40),
+                approval_source: Some("cli".into()),
+                destroyed_at_unix: None,
+                est_cost: CostEstimate::Unknown,
+                note: None,
+            })
+            .expect("append");
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_box_vast_does_not_list_clears_the_ledger() {
+        let _guard = slot_lock().lock().await;
+        install_vast_api(Some(Arc::new(FakeVast::new(7.73))));
+        let state = app(test_config());
+        seed_active(&state, 42);
+        let base = serve_s07(Arc::clone(&state)).await;
+
+        let res = reqwest::Client::new()
+            .post(format!("{base}/v1/vast/instances/42/forget?confirm=true"))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 200);
+        let active = Ledger::open(&state.paths)
+            .expect("ledger")
+            .active()
+            .expect("active");
+        assert!(active.is_empty(), "{active:?}");
+
+        install_vast_api(None);
+    }
+
+    #[tokio::test]
+    async fn forgetting_when_vast_times_out_is_a_503_and_leaves_the_row() {
+        let _guard = slot_lock().lock().await;
+        install_vast_api(Some(Arc::new(FakeVast::new(7.73).failing())));
+        let state = app(test_config());
+        seed_active(&state, 42);
+        let base = serve_s07(Arc::clone(&state)).await;
+
+        let res = reqwest::Client::new()
+            .post(format!("{base}/v1/vast/instances/42/forget?confirm=true"))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 503);
+        let body: ErrorEnvelope = res.json().await.expect("envelope");
+        assert_eq!(body.error.kind, "vast_unreachable");
+        let active = Ledger::open(&state.paths)
+            .expect("ledger")
+            .active()
+            .expect("active");
+        assert_eq!(active.len(), 1, "a timeout must not look like gone");
+        assert_eq!(active[0].instance_id, Some(InstanceId(42)));
+
+        install_vast_api(None);
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_live_box_is_a_409() {
+        let _guard = slot_lock().lock().await;
+        install_vast_api(Some(Arc::new(FakeVast::new(7.73).live())));
+        let state = app(test_config());
+        seed_active(&state, 42);
+        let base = serve_s07(Arc::clone(&state)).await;
+
+        let res = reqwest::Client::new()
+            .post(format!("{base}/v1/vast/instances/42/forget?confirm=true"))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 409);
+        let active = Ledger::open(&state.paths)
+            .expect("ledger")
+            .active()
+            .expect("active");
+        assert_eq!(active.len(), 1);
+
+        install_vast_api(None);
+    }
+
+    async fn serve_with_studio(state: Arc<AppState>) -> String {
+        let app = axum::Router::new()
+            .merge(super::router())
+            .merge(crate::api::studio::router())
+            .merge(crate::api::jobs::router())
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind::<std::net::SocketAddr>(
+            "127.0.0.1:0".parse().expect("loopback addr"),
+        )
+        .await
+        .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_bare_api_studio_up_requires_human_confirm_when_the_flag_is_on() {
+        let _guard = slot_lock().lock().await;
+        install_vast_api(Some(Arc::new(FakeVast::new(7.73))));
+
+        let mut cfg = test_config();
+        cfg.vast.require_human_confirm = true;
+        cfg.docker.studio_digest = "sha256:test".into();
+        let state = app(cfg);
+        let base = serve_with_studio(Arc::clone(&state)).await;
+        let http = reqwest::Client::new();
+
+        let res = http
+            .post(format!("{base}/v1/studio/up"))
+            .json(&serde_json::json!({
+                "confirm": true,
+                "max_usd_per_hour": 1.20
+            }))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 409);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(
+            body["error"]["kind"], "approval_required",
+            "omitting source must not skip the human gate: {body}"
+        );
+        let pending = body["error"]["code"]
+            .as_str()
+            .expect("the pending id is carried");
+        let listed: Vec<ApprovalRequest> = http
+            .get(format!("{base}/v1/approvals"))
+            .send()
+            .await
+            .expect("get")
+            .json()
+            .await
+            .expect("approvals");
+        assert!(
+            listed.iter().any(|a| a.id.to_string() == pending),
+            "studio money errors must park an approval: {listed:?}"
+        );
+
+        install_vast_api(None);
     }
 }

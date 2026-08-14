@@ -19,14 +19,14 @@ pub mod rent;
 pub mod stall;
 
 pub use api::{FixtureCall, FixtureCreate, FixtureVast, VastApi, VastApiHttp};
-pub use boot::watch_boot;
+pub use boot::{watch_boot, watch_boot_on_expire, WatchdogExpire};
 pub use offers::{
     constraint_failures, gpu_name_vocabulary, offer_matches, profile_to_query, search_unified,
     QueryOverrides,
 };
 pub use query::build_query;
 pub use rent::{
-    destroy, destroy_within, park, rent, rent_with_offer, rented_backend, wake, weekly_disk_usd,
-    VastProvisioner,
+    all_in_hourly, destroy, destroy_within, park, rent, rent_with_offer, rented_backend, wake,
+    weekly_disk_usd, VastProvisioner,
 };
 pub use stall::{restart_download, sample_download};
