@@ -52,10 +52,24 @@ Optional custom nodes at build time:
 
 Dated rollback tags (`:cu128-YYYYMMDD`) are pushed by the workflow.
 
+## Current pin (refresh after every image push)
+
+`cu128` / `cu128-20260807` from GHA run 31216469130 (2026-08-07):
+
+```
+sha256:e42fe71e22d4e61945164fda8328ae7732159df75d5f1b363a7b92cd46d2cb84
+```
+
+Set `[docker] studio_digest` to that value (see `config.example.toml`). The daemon
+refuses `studio up` until the field is `sha256:` + 64 hex, and the rent path sends
+`ghcr.io/buckster123/vastai-studio:cu128@sha256:…`, not the floating tag. After a
+rebuild, copy the digest the workflow prints into `studio_digest` **and**
+`PUBLISHED_STUDIO_DIGEST` in `crates/apexrouter-core/src/config.rs`.
+
 ## What ApexRouter sends at rent time
 
 ```
-image:       ghcr.io/buckster123/vastai-studio:cu128
+image:       ghcr.io/buckster123/vastai-studio:cu128@sha256:<studio_digest>
 args:        ["sleep", "infinity"]
 onstart:     bash /app/studio.sh > /var/log/studio.log 2>&1 &
 host:        127.0.0.1

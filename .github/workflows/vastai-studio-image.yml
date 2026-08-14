@@ -68,3 +68,7 @@ jobs:
             docker/studio/
           docker push ghcr.io/buckster123/vastai-studio:cu128
           docker push ghcr.io/buckster123/vastai-studio:cu128-${{ steps.date.outputs.stamp }}
+          echo "Refresh [docker] studio_digest and PUBLISHED_STUDIO_DIGEST with:"
+          docker image inspect \
+            --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+            ghcr.io/buckster123/vastai-studio:cu128

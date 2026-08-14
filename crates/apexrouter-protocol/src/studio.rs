@@ -101,7 +101,7 @@ pub struct ServiceSpec {
 /// ports for the creative lanes. `onstart` runs the idempotent `studio.sh` (S6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StudioLaunch {
-    /// Resolved from `[docker].studio` by `ImageType::Studio`.
+    /// Resolved from `[docker].studio`, pinned with `studio_digest` when set.
     pub image: String,
     /// Always [`ImageType::Studio`] for a studio recipe; kept explicit for serde honesty.
     pub image_type: ImageType,

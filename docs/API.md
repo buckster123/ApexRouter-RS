@@ -1591,8 +1591,9 @@ Every on-disk `ServiceRecord` plus the last probe. Unprobed rows are `unknown`.
 #### `POST /v1/studio/up?source=` — body `StudioUpRequest` → `409` | `JobRecord`
 
 Resolution: wake a parked studio, else converge tunnels on a running box, else rent. Rent and
-wake require `confirm: true` and `max_usd_per_hour`. An empty `[docker] studio_digest` is **409
-before SpendApproval**. `?source=` defaults to `api` (not `cli`). After register, a 180 s
+wake require `confirm: true` and `max_usd_per_hour`. An empty or malformed `[docker]
+studio_digest` (not `sha256:` + 64 hex) is **409 before SpendApproval**. A valid pin is
+applied as `image@digest` on the rent path. `?source=` defaults to `api` (not `cli`). After register, a 180 s
 **no-progress** readiness barrier; failure bails the job and does not destroy. `100%` is claimed
 only after the barrier.
 

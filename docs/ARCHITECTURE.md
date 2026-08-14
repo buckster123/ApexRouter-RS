@@ -1491,6 +1491,8 @@ download_dir = "~/models"
 prebuilt = "ghcr.io/buckster123/vastai-gguf:prebuilt"
 builder  = "ghcr.io/buckster123/vastai-gguf:builder"
 vllm     = "ghcr.io/buckster123/vastai-gguf:vllm"
+studio   = "ghcr.io/buckster123/vastai-studio:cu128"
+studio_digest = ""                        # empty = refuse ImageType::Studio rent (F015)
 
 [known_forks."deepseek-v4"]
 match_repo     = "deepseek-ai/DeepSeek-V4*"
@@ -1871,7 +1873,8 @@ apexrouter studio status [--json] | up --yes --max-hourly F [--recipe ID]
       # status is ReadState (daemon-optional). up/down are Mutate.
       # up resolves wake → converge → rent. down parks; it never destroys.
       # --max-hourly is required on up (and on vast wake); there is no silent $1.50 default.
-      # empty [docker] studio_digest is 409 before SpendApproval.
+      # empty/malformed [docker] studio_digest is 409 before SpendApproval;
+      # a pin is applied as image@digest on the rent path.
 apexrouter tunnel up <instance-id> | down [<id>] | status [--json]
 apexrouter approvals ls | grant <id> | deny <id>
 
@@ -1958,7 +1961,7 @@ are long and operational: an agent should get from `apexrouter_status` to a work
 | `apexrouter_vast_rent` | `{profile\|offer_id, launch, confirm: true, max_usd_per_hour}` | **Spends money.** Without `confirm` and `max_usd_per_hour` it returns `isError: true` **carrying the full cost preview and current credit** — a refusal that doubles as a dry run showing the bill. Subject to the daemon-side ceiling and, if configured, a human approval. |
 | `apexrouter_vast_destroy` | `{id, confirm: true}` | Tear down; verifies before forgetting; returns accrued cost. |
 | `apexrouter_studio_status` | `{}` | Studio facts, service liveness, tunnels, next up path. |
-| `apexrouter_studio_up` | `{confirm: true, max_usd_per_hour, recipe_id?, machine_id?, offer_id?}` | **Spends money** on wake/rent. Same confirm gate as rent. Empty `studio_digest` is 409 before approval. |
+| `apexrouter_studio_up` | `{confirm: true, max_usd_per_hour, recipe_id?, machine_id?, offer_id?}` | **Spends money** on wake/rent. Same confirm gate as rent. Empty or malformed `studio_digest` is 409 before approval; a pin is sent as `image@digest`. |
 | `apexrouter_studio_down` | `{}` | Park the studio. Never destroys. Unconfirmed (reduces spend). |
 | `apexrouter_vast_park` | `{id, confirm: true}` | GPUs off, disk held. MCP requires confirm even though REST does not. |
 | `apexrouter_vast_wake` | `{id, confirm: true, max_usd_per_hour}` | **Resumes the hourly bill.** Same confirm gate as rent. |

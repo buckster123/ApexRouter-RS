@@ -892,19 +892,19 @@ impl Check for StudioImageDigest {
         CheckNeeds::Local
     }
     async fn run(&self, ctx: &CheckCtx) -> CheckResult {
-        let digest = ctx.cfg.docker.studio_digest.trim();
-        if digest.is_empty() {
+        if !ctx.cfg.docker.studio_digest_is_pinned() {
             return result(
                 &self.id(),
                 self.label(),
                 CheckStatus::Fail,
                 format!(
-                    "[docker] studio_digest is empty — `studio up` will refuse rather than \
-                     rent {} (unpublished tag, audit F015)",
+                    "[docker] studio_digest is not a sha256:64-hex pin — `studio up` will \
+                     refuse rather than rent {} (audit F015)",
                     ctx.cfg.docker.studio
                 ),
                 Some(
-                    "build and push docker/studio, then set [docker] studio_digest = \"sha256:…\"",
+                    "set [docker] studio_digest to the published cu128 digest (see \
+                     config.example.toml) or rebuild docker/studio and pin the new one",
                 ),
             );
         }
@@ -912,7 +912,7 @@ impl Check for StudioImageDigest {
             &self.id(),
             self.label(),
             CheckStatus::Pass,
-            format!("{}@{digest}", ctx.cfg.docker.studio),
+            ctx.cfg.docker.studio_ref(),
             None,
         )
     }
@@ -1593,10 +1593,27 @@ mod tests {
         assert_eq!(empty.status, CheckStatus::Fail, "{}", empty.detail);
         assert!(empty.detail.contains("studio_digest"), "{}", empty.detail);
 
+        let mut fake = ctx().cfg.as_ref().clone();
+        fake.docker.studio_digest = "sha256:abc".into();
+        let placeholder = run_local("studio.image", &ctx_with(fake)).await;
+        assert_eq!(
+            placeholder.status,
+            CheckStatus::Fail,
+            "{}",
+            placeholder.detail
+        );
+
         let mut cfg = ctx().cfg.as_ref().clone();
-        cfg.docker.studio_digest = "sha256:abc".into();
+        cfg.docker.studio_digest = crate::config::PUBLISHED_STUDIO_DIGEST.into();
         let pinned = run_local("studio.image", &ctx_with(cfg)).await;
         assert_eq!(pinned.status, CheckStatus::Pass, "{}", pinned.detail);
+        assert!(
+            pinned
+                .detail
+                .contains(crate::config::PUBLISHED_STUDIO_DIGEST),
+            "{}",
+            pinned.detail
+        );
     }
 
     #[tokio::test]

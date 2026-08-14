@@ -300,13 +300,24 @@ Phases 1–2 and 3–7 are independent tracks; T1 needs nothing from ApexRouter 
   confirm gates as REST. Web UI **Studio** panel (`#studio`) handles `StudioChanged`.
   `GET /v1/services` is mounted. Honesty the 2026-08-07 Phase 7 note over-claimed: readiness
   is a 180 s **no-progress** barrier (not `health_deadline_ms`); `Healthy` is not 100% until
-  the barrier completes; an empty `[docker] studio_digest` is 409 before SpendApproval and
-  blocks a real `studio up` until the image is pinned. Phase 8 acceptance on ★140330 still
-  open.
+  the barrier completes; an empty or malformed `[docker] studio_digest` is 409 before
+  SpendApproval. Phase 8 acceptance on ★140330 still open.
+- **2026-08-14** — **Studio image is published and the digest is load-bearing.**
+  `ghcr.io/buckster123/vastai-studio:cu128` (also `cu128-20260807`) shipped in GHA run
+  31216469130 on 2026-08-07. Anonymous GHCR manifest GET on 2026-08-14 returned
+  `sha256:e42fe71e22d4e61945164fda8328ae7732159df75d5f1b363a7b92cd46d2cb84`.
+  `Config::default()` and `config.example.toml` keep `studio_digest` empty (fail-closed;
+  a missing file must not silently enable rent). The operator copies that digest into
+  `[docker] studio_digest`. `require_studio_digest` demands `sha256:` + 64 hex, and
+  `studio_to_container` / `Config::image_for(Studio)` send `image@digest` to vast — a
+  config string that is not applied would still pull the floating tag. Do not treat an
+  unauthenticated raw `/v2/.../manifests/cu128` 401 as “unpublished”; GHCR challenges
+  first, then serves the public image with an anonymous token.
 - **2026-08-07** — **Phase 7 shipped.** The one verb: `GET/POST /v1/studio`, `/up`, `/down`
   merged in `v1_routes()`; CLI `apexrouter studio up|down|status`. Resolution wake →
   converge → rent under SpendApproval; down = park only; multi-tunnel + ServiceRecords +
-  OpenAI alias bind on success. Phase 8 acceptance on ★140330 still open (needs image push).
+  OpenAI alias bind on success. Phase 8 acceptance on ★140330 still open (image was
+  pushed 2026-08-07; digest pin landed 2026-08-14).
 - **2026-08-07** — **Phase 6 shipped.** `core::studio::studio_budget()` (per-device free =
   capacity − Σ reserved − headroom → `VramBudget` for existing `fit()`); `server::svc_prober`
   probes ServiceRecords via local tunnels (`/system_stats` / `/v1/models`), caches
@@ -316,8 +327,9 @@ Phases 1–2 and 3–7 are independent tracks; T1 needs nothing from ApexRouter 
   stop.sh,install-custom-nodes.sh,README.md}` + GHA `vastai-studio image` workflow. Image
   ref `ghcr.io/buckster123/vastai-studio:cu128` (dated rollback tags). llama-server via
   `COPY --from=vastai-gguf:prebuilt`; ComfyUI pin `e803f24` (R3); python3.12-dev + torch
-  cu128; idempotent onstart with `/run/studio/*.pid`; exact-file weight pulls. **Not yet
-  built/pushed to ghcr** — dispatch the workflow when ready.
+  cu128; idempotent onstart with `/run/studio/*.pid`; exact-file weight pulls. **Pushed
+  2026-08-07** (GHA 31216469130); pin and rent-path application landed 2026-08-14 — see
+  the amendment of that date. Do not rebuild to “discover” a digest.
 - **2026-08-07** — **Phase 3–4 foundation shipped** (protocol + multi-tunnel + store). Additive
   only: `RecipeKind::VastStudio`, `ServiceSpec`/`ServiceRecord`/`StudioRecord`,
   `ImageType::Studio`, `Event::ServiceChanged|Removed|StudioChanged`,
