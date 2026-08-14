@@ -76,15 +76,14 @@ const METHODS: [&str; 8] = [
     "get", "post", "put", "patch", "delete", "head", "options", "trace",
 ];
 
-/// The one control route S-02 declares public (`auth::is_public`), so the presence probe's
-/// `403` cannot apply to it: it is not behind the auth layer at all.
+/// The one control route outside `require_auth`, so the presence probe's `403` cannot
+/// apply to it. `/metrics` is bearer-free but *behind* the auth layer (Host allowlist,
+/// audit F018) — PATCH + foreign Origin is 403, so the probe covers it.
 ///
 /// This is a carve-out of one path, not a route list, and it cannot rot silently —
-/// [`the_public_carve_out_is_still_exactly_one_public_route`] proves each entry really is
+/// [`the_public_carve_out_is_still_exactly_the_public_set`] proves each entry really is
 /// outside the auth layer *and* really is served.
-/// Control paths outside the auth layer — presence probe's `403` cannot apply (see
-/// `the_public_carve_out_is_still_exactly_the_public_set`).
-const PUBLIC_ROUTES: [&str; 2] = ["/health", "/metrics"];
+const PUBLIC_ROUTES: [&str; 1] = ["/health"];
 
 /// The `Origin` the presence probe sends: an authority this daemon can never be.
 const FOREIGN_ORIGIN: &str = "http://apexrouter-mount-guard.invalid";
@@ -849,9 +848,10 @@ async fn the_absent_route_signature_is_real() {
 
 /// The `PUBLIC_ROUTES` carve-out is exactly what it claims: served, and outside the auth layer.
 ///
-/// The carve-out exists because §6.2's `/health` (and `/metrics`) are public, so the `403`
-/// the presence probe relies on cannot apply. That makes them the place this guard could be
-/// widened into a hole, so each entry is checked from both sides.
+/// The carve-out exists because §6.2's `/health` is public, so the `403` the presence
+/// probe relies on cannot apply. That makes it the place this guard could be widened
+/// into a hole, so each entry is checked from both sides. `/metrics` is bearer-free
+/// but Host-gated and is covered by the 403 probe.
 #[tokio::test]
 async fn the_public_carve_out_is_still_exactly_the_public_set() {
     let d = Daemon::boot().await;
@@ -866,11 +866,6 @@ async fn the_public_carve_out_is_still_exactly_the_public_set() {
             "/health" => assert!(
                 get.body.contains("\"product\""),
                 "/health answered 200 but not with the control-plane health body: {:?}",
-                get.body
-            ),
-            "/metrics" => assert!(
-                get.body.contains("apexrouter_") || get.body.contains("# TYPE"),
-                "/metrics answered 200 but not with Prometheus text: {:?}",
                 get.body
             ),
             other => panic!("PUBLIC_ROUTES gained {other} without a body assertion"),

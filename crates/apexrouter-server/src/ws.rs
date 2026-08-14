@@ -36,6 +36,10 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 /// Upgrade, subscribe, snapshot, stream.
+///
+/// Origin is gated **before** this handler: `GET /ws` is a mutation-equivalent read of the
+/// whole rig (audit F007), so [`crate::auth::require_auth`] runs Rule 2 and a foreign
+/// Origin never reaches `on_upgrade`.
 pub async fn ws_handler(ws: WebSocketUpgrade, State(s): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(move |socket| pump(s, socket))
 }
