@@ -2481,7 +2481,7 @@ mod tests {
 
         let mut cfg = test_config();
         cfg.vast.require_human_confirm = true;
-        cfg.docker.studio_digest = "sha256:test".into();
+        cfg.docker.studio_digest = apexrouter_core::config::PUBLISHED_STUDIO_DIGEST.into();
         let state = app(cfg);
         let base = serve_with_studio(Arc::clone(&state)).await;
         let http = reqwest::Client::new();

@@ -423,12 +423,36 @@ pub struct DockerCfg {
     pub vllm: String,
     /// Multi-service studio image (llama-server + ComfyUI). See `docs/STUDIO.md` S6.
     pub studio: String,
-    /// Image digest (`sha256:…`) pinned before any `ImageType::Studio` rent.
+    /// Image digest (`sha256:` + 64 hex) pinned before any `ImageType::Studio` rent.
     ///
-    /// Empty means the tag is unpublished — `studio up` refuses rather than creating a
-    /// contract against a 401 pull (audit F015).
+    /// Empty or malformed means the tag is unpinned — `studio up` refuses rather than
+    /// creating a contract against a floating tag or a 401 pull (audit F015). The
+    /// published `cu128` / `cu128-20260807` digest is [`PUBLISHED_STUDIO_DIGEST`].
     #[serde(default)]
     pub studio_digest: String,
+}
+
+/// Digest of `ghcr.io/buckster123/vastai-studio:cu128` from GHA run 31216469130
+/// (2026-08-07, also tagged `cu128-20260807`). Verified by anonymous GHCR manifest
+/// GET on 2026-08-14 (`docker-content-digest`). Bump only after a new image push.
+pub const PUBLISHED_STUDIO_DIGEST: &str =
+    "sha256:e42fe71e22d4e61945164fda8328ae7732159df75d5f1b363a7b92cd46d2cb84";
+
+/// `true` when `digest` is `sha256:` followed by exactly 64 hex digits.
+pub fn digest_looks_pinned(digest: &str) -> bool {
+    let Some(hex) = digest.trim().strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Append `@digest` when the digest is pinned and `image` is not already digested.
+pub fn pin_image_digest(image: &str, digest: &str) -> String {
+    let image = image.trim();
+    if !digest_looks_pinned(digest) || image.contains('@') {
+        return image.to_owned();
+    }
+    format!("{}@{}", image, digest.trim())
 }
 
 impl Default for DockerCfg {
@@ -440,6 +464,18 @@ impl Default for DockerCfg {
             studio: "ghcr.io/buckster123/vastai-studio:cu128".to_owned(),
             studio_digest: String::new(),
         }
+    }
+}
+
+impl DockerCfg {
+    /// `true` when [`Self::studio_digest`] is a `sha256:` + 64 hex digits.
+    pub fn studio_digest_is_pinned(&self) -> bool {
+        digest_looks_pinned(&self.studio_digest)
+    }
+
+    /// Image ref vast will pull: `studio@sha256:…` when pinned, else the floating tag.
+    pub fn studio_ref(&self) -> String {
+        pin_image_digest(&self.studio, &self.studio_digest)
     }
 }
 
@@ -1154,7 +1190,7 @@ impl Config {
             ImageType::Prebuilt => self.docker.prebuilt.clone(),
             ImageType::Builder => self.docker.builder.clone(),
             ImageType::Vllm => self.docker.vllm.clone(),
-            ImageType::Studio => self.docker.studio.clone(),
+            ImageType::Studio => self.docker.studio_ref(),
         }
     }
 
@@ -1670,7 +1706,55 @@ mod tests {
         assert_eq!(c.image_for(ImageType::Prebuilt), c.docker.prebuilt);
         assert_eq!(c.image_for(ImageType::Builder), c.docker.builder);
         assert_eq!(c.image_for(ImageType::Vllm), c.docker.vllm);
-        assert_eq!(c.image_for(ImageType::Studio), c.docker.studio);
+        assert_eq!(
+            c.image_for(ImageType::Studio),
+            c.docker.studio,
+            "an unpinned studio digest must not invent an @ref"
+        );
+    }
+
+    #[test]
+    fn studio_ref_pins_a_real_digest_and_rejects_a_placeholder() {
+        assert!(digest_looks_pinned(PUBLISHED_STUDIO_DIGEST));
+        assert!(!digest_looks_pinned(""));
+        assert!(!digest_looks_pinned("sha256:abc"));
+        let mut d = DockerCfg::default();
+        assert_eq!(d.studio_ref(), d.studio);
+        d.studio_digest = PUBLISHED_STUDIO_DIGEST.to_owned();
+        assert_eq!(
+            d.studio_ref(),
+            format!("{}@{PUBLISHED_STUDIO_DIGEST}", d.studio)
+        );
+        let mut cfg = Config::default();
+        cfg.docker.studio_digest = PUBLISHED_STUDIO_DIGEST.to_owned();
+        assert_eq!(
+            cfg.image_for(ImageType::Studio),
+            format!("{}@{PUBLISHED_STUDIO_DIGEST}", cfg.docker.studio)
+        );
+        d.studio = format!("{}@sha256:{}", d.studio, "ab".repeat(32));
+        assert_eq!(
+            d.studio_ref(),
+            d.studio,
+            "an already-digested ref is left alone"
+        );
+    }
+
+    #[test]
+    fn a_partial_docker_table_keeps_image_defaults() {
+        let c = parse_config(&format!(
+            "[docker]\nstudio_digest = \"{PUBLISHED_STUDIO_DIGEST}\"\n"
+        ))
+        .expect("partial [docker] must parse");
+        let d = DockerCfg::default();
+        assert_eq!(c.docker.studio, d.studio);
+        assert_eq!(c.docker.prebuilt, d.prebuilt);
+        assert_eq!(c.docker.builder, d.builder);
+        assert_eq!(c.docker.vllm, d.vllm);
+        assert_eq!(c.docker.studio_digest, PUBLISHED_STUDIO_DIGEST);
+        assert_eq!(
+            c.image_for(ImageType::Studio),
+            format!("{}@{PUBLISHED_STUDIO_DIGEST}", d.studio)
+        );
     }
 
     #[test]

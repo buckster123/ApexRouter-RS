@@ -554,7 +554,8 @@ pub fn definitions() -> Vec<Value> {
              nothing and instead returns an error carrying the cost preview — the same \
              gate as `apexrouter_vast_rent`. Resolution is wake a parked studio, else \
              converge tunnels on a running box, else rent from the studio-96gb recipe. \
-             An empty `[docker] studio_digest` is a 409 before SpendApproval. Identify \
+             An empty or malformed `[docker] studio_digest` is a 409 before \
+             SpendApproval; a pin is sent as image@digest. Identify \
              as MCP so the human-confirm flag can see you. Down is a different tool and \
              never destroys.",
             obj(

@@ -210,8 +210,12 @@ builder = "ghcr.io/buckster123/vastai-gguf:builder"
 vllm = "ghcr.io/buckster123/vastai-gguf:vllm"
 # Multi-service studio (LLM + Comfy video/image). See docs/STUDIO.md S6 and docker/studio/.
 studio = "ghcr.io/buckster123/vastai-studio:cu128"
-# Pin a digest before `studio up`. Empty = unpublished; the daemon refuses ImageType::Studio
-# rent rather than billing a box whose `docker pull` 401s.
+# Pin a digest before `studio up`. Empty or not `sha256:`+64 hex = unpinned; the daemon
+# refuses ImageType::Studio rent rather than billing a box on a floating tag (a 401
+# pull still bills). When set, the rent path sends `studio@digest`, not the tag alone.
+# Published cu128 / cu128-20260807 (GHA 31216469130, 2026-08-07; verified 2026-08-14):
+#   sha256:e42fe71e22d4e61945164fda8328ae7732159df75d5f1b363a7b92cd46d2cb84
+# Copy that into the value to pin. Default stays empty so a missing file is fail-closed.
 studio_digest = ""
 
 # Genuinely undiscoverable knowledge: which model needs which llama.cpp fork. A match here

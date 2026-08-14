@@ -91,3 +91,13 @@ Actions → "vastai-studio image" → Run workflow
 ```
 
 Requires a published `vastai-gguf:prebuilt` (llama-server is `COPY --from` that image).
+
+Current `cu128` digest (GHA 31216469130, 2026-08-07; also tagged `cu128-20260807`):
+
+```
+sha256:e42fe71e22d4e61945164fda8328ae7732159df75d5f1b363a7b92cd46d2cb84
+```
+
+Pin it as `[docker] studio_digest`. ApexRouter sends `image@digest` at rent time.
+After a rebuild, the workflow prints the new digest — update the pin and
+`PUBLISHED_STUDIO_DIGEST` together.

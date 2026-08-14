@@ -444,7 +444,7 @@ async fn up_rent(
     // Prefer the offer's live machine_id over the recipe pin (pin may be off-market).
     let record_machine_id = offer.machine_id.or(machine_id);
 
-    let container = studio_to_container(&launch, &cfg.docker.studio);
+    let container = studio_to_container(&launch, &cfg.docker);
     let rent_req = RentRequest {
         profile: Some(profile_id.clone()),
         offer_id: Some(offer_id),
@@ -638,7 +638,7 @@ fn launch_for(state: &Arc<AppState>, studio: &StudioRecord) -> anyhow::Result<St
     }
     // Fall back to the seed services so converge still works without a recipe.
     Ok(StudioLaunch {
-        image: state.cfg().docker.studio.clone(),
+        image: state.cfg().docker.studio_ref(),
         image_type: ImageType::Studio,
         disk_gb: 250,
         env: Default::default(),
@@ -751,7 +751,7 @@ async fn register_openai_lanes(
                 ServiceRuntime::Vllm => ContainerRuntime::Vllm,
                 _ => ContainerRuntime::LlamaCpp,
             },
-            launch: studio_to_container(launch, &state.cfg().docker.studio),
+            launch: studio_to_container(launch, &state.cfg().docker),
             tunnel: state
                 .store
                 .load_tunnels()?
@@ -854,11 +854,14 @@ async fn resolve_studio_offer(
     })
 }
 
-fn studio_to_container(launch: &StudioLaunch, default_image: &str) -> ContainerLaunch {
+fn studio_to_container(
+    launch: &StudioLaunch,
+    docker: &apexrouter_core::config::DockerCfg,
+) -> ContainerLaunch {
     let image = if launch.image.is_empty() {
-        default_image.to_owned()
+        docker.studio_ref()
     } else {
-        launch.image.clone()
+        apexrouter_core::config::pin_image_digest(&launch.image, &docker.studio_digest)
     };
     let mut env = launch.env.clone();
     if let Some(plan) = launch
@@ -994,10 +997,10 @@ fn require_studio_digest(
     if image_type != ImageType::Studio {
         return Ok(());
     }
-    if docker.studio_digest.trim().is_empty() {
+    if !docker.studio_digest_is_pinned() {
         return Err(ApiError::conflict(format!(
-            "studio image `{}` has no pinned [docker] studio_digest — refusing to rent an \
-             unpublished tag (a 401 pull still bills the box)",
+            "studio image `{}` has no pinned [docker] studio_digest (need sha256: + 64 hex) \
+             — refusing to rent a floating tag (a 401 pull still bills the box)",
             docker.studio
         )));
     }
@@ -1178,11 +1181,40 @@ mod tests {
             expose_public: false,
             services: studio_96gb_services(),
         };
-        let c = studio_to_container(&launch, "fallback");
+        let docker = apexrouter_core::config::DockerCfg::default();
+        let c = studio_to_container(&launch, &docker);
         assert_eq!(c.image_type, ImageType::Studio);
         assert_eq!(c.port, 8000);
-        assert_eq!(c.image, launch.image);
+        assert_eq!(
+            c.image, launch.image,
+            "an unpinned digest must not rewrite a catalog tag"
+        );
         assert!(!c.expose_public);
+    }
+
+    #[test]
+    fn studio_to_container_pins_a_catalog_tag() {
+        let launch = StudioLaunch {
+            image: "ghcr.io/buckster123/vastai-studio:cu128".into(),
+            image_type: ImageType::Studio,
+            disk_gb: 250,
+            env: Default::default(),
+            onstart: "bash /app/studio.sh &".into(),
+            host: "127.0.0.1".into(),
+            expose_public: false,
+            services: studio_96gb_services(),
+        };
+        let mut docker = apexrouter_core::config::DockerCfg::default();
+        docker.studio_digest = apexrouter_core::config::PUBLISHED_STUDIO_DIGEST.to_owned();
+        let c = studio_to_container(&launch, &docker);
+        assert_eq!(
+            c.image,
+            format!(
+                "{}@{}",
+                launch.image,
+                apexrouter_core::config::PUBLISHED_STUDIO_DIGEST
+            )
+        );
     }
 
     #[test]
@@ -1217,6 +1249,8 @@ mod tests {
         );
         let mut pinned = docker;
         pinned.studio_digest = "sha256:abc".into();
+        require_studio_digest(&pinned, ImageType::Studio).expect_err("a placeholder is not a pin");
+        pinned.studio_digest = apexrouter_core::config::PUBLISHED_STUDIO_DIGEST.to_owned();
         require_studio_digest(&pinned, ImageType::Studio).expect("pinned");
     }
 
