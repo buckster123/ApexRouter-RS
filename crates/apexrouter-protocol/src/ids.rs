@@ -48,6 +48,32 @@ impl fmt::Display for IdError {
 
 impl std::error::Error for IdError {}
 
+/// `const` so seed ids can be checked at compile time (`const _: () = assert!(…)`).
+pub const fn slug_is_valid(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_SLUG_LEN {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ok = if i == 0 {
+            (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+        } else {
+            (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'.'
+                || b == b'_'
+                || b == b'-'
+        };
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Validate a slug against `^[a-z0-9][a-z0-9._-]{0,63}$`.
 fn validate_slug(s: &str) -> Result<(), IdError> {
     if s.is_empty() {
@@ -93,6 +119,18 @@ macro_rules! slug_id {
             /// Consume the id, yielding the validated string.
             pub fn into_string(self) -> String {
                 self.0
+            }
+
+            /// A crate-authored seed. `s` is a compile-time-known valid slug.
+            ///
+            /// Callers put `const _: () = assert!(slug_is_valid(s));` next to the literal.
+            /// A bad constant is a compile-time bug, not a production `expect`.
+            pub fn from_seed(s: &'static str) -> Self {
+                debug_assert!(
+                    crate::ids::slug_is_valid(s),
+                    "seed {s:?} is not a valid slug"
+                );
+                $name(s.to_owned())
             }
         }
 
@@ -293,6 +331,16 @@ mod tests {
         let j = JobId::new();
         let s = serde_json::to_string(&j).expect("ser");
         assert_eq!(serde_json::from_str::<JobId>(&s).expect("de"), j);
+    }
+
+    #[test]
+    #[test]
+    fn seed_ids_are_valid_slugs() {
+        for s in ["studio-96gb", "studio-llm"] {
+            assert!(slug_is_valid(s), "{s}");
+            assert_eq!(RecipeId::from_seed(s).as_str(), s);
+            assert_eq!(Alias::from_seed(s).as_str(), s);
+        }
     }
 
     #[test]

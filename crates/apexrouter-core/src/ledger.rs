@@ -34,11 +34,13 @@ use apexrouter_protocol::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 /// The prefix that ties a follow-up row back to the `Reserved` row it resolves.
 const RESERVE_REF: &str = "reserve_seq=";
+/// How far back `next_seq` reads before falling back to a full scan (F038).
+const SEQ_TAIL_BYTES: u64 = 16 * 1024;
 
 /// `$STATE/ledger.jsonl`, opened `O_APPEND`.
 #[derive(Clone, Debug)]
@@ -91,13 +93,7 @@ impl Ledger {
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|e| self.io(std::io::Error::from(e)))?;
 
-        let seq = self
-            .rows()?
-            .iter()
-            .map(|r| r.seq)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let seq = self.next_seq()?;
 
         let mut row = row.clone();
         row.seq = seq;
@@ -114,6 +110,61 @@ impl Ledger {
         file.sync_all().map_err(|source| self.io(source))?;
 
         Ok(seq)
+    }
+
+    /// Next sequence number: tail-max of the last 16 KiB, full scan if the tail is empty
+    /// or unparseable. Held under the same exclusive flock as the write.
+    fn next_seq(&self) -> Result<u64> {
+        if let Some(n) = self.max_seq_from_tail()? {
+            return Ok(n.saturating_add(1));
+        }
+        Ok(self
+            .rows()?
+            .iter()
+            .map(|r| r.seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1))
+    }
+
+    /// Largest `seq` visible in the last [`SEQ_TAIL_BYTES`]. `None` means "look at the
+    /// whole file" — empty, torn, or a single line larger than the window.
+    fn max_seq_from_tail(&self) -> Result<Option<u64>> {
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(self.io(source)),
+        };
+        let len = file.metadata().map_err(|source| self.io(source))?.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        let start = len.saturating_sub(SEQ_TAIL_BYTES);
+        file.seek(SeekFrom::Start(start))
+            .map_err(|source| self.io(source))?;
+        let mut buf = String::new();
+        file.read_to_string(&mut buf)
+            .map_err(|source| self.io(source))?;
+        let mut lines = buf.lines();
+        if start > 0 {
+            // The window likely opens mid-line; that fragment is not a row.
+            let _ = lines.next();
+        }
+        let mut max = None;
+        let mut saw_line = false;
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            saw_line = true;
+            if let Ok(row) = serde_json::from_str::<LedgerRow>(line) {
+                max = Some(max.map_or(row.seq, |m: u64| m.max(row.seq)));
+            }
+        }
+        if start > 0 && !saw_line {
+            return Ok(None);
+        }
+        Ok(max)
     }
 
     /// Every row, in file order. A row that will not parse is skipped and reported, never
@@ -681,6 +732,22 @@ mod tests {
         assert_eq!(rows.len(), 40, "every row parsed, so no line was torn");
         let seqs: HashSet<u64> = rows.iter().map(|r| r.seq).collect();
         assert_eq!(seqs.len(), 40, "sequence numbers are unique");
+    }
+
+    #[test]
+    fn next_seq_reads_the_tail_not_the_whole_file() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let l = ledger(dir.path());
+        for _ in 0..80 {
+            l.append(&row(LedgerState::Running, Some(1))).expect("pad");
+        }
+        assert!(
+            std::fs::metadata(&l.path).expect("stat").len() > SEQ_TAIL_BYTES,
+            "the pad must overflow the tail window"
+        );
+        let next = l.append(&row(LedgerState::Running, Some(1))).expect("next");
+        assert_eq!(next, 81);
+        assert_eq!(l.max_seq_from_tail().expect("tail"), Some(81));
     }
 
     #[test]

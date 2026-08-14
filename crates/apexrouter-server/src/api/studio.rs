@@ -343,10 +343,10 @@ async fn up_rent(
     req: StudioUpRequest,
 ) -> Result<Response, ApiError> {
     let cfg = s.cfg();
-    let recipe_id = req
-        .recipe_id
-        .clone()
-        .unwrap_or_else(|| RecipeId::parse(DEFAULT_RECIPE).expect("seed id"));
+    let recipe_id = req.recipe_id.clone().unwrap_or_else(|| {
+        const _: () = assert!(apexrouter_protocol::slug_is_valid(DEFAULT_RECIPE));
+        RecipeId::from_seed(DEFAULT_RECIPE)
+    });
     // Ensure seeds exist even if the daemon was upgraded mid-session.
     let _ = catalog::ensure_studio_seeds(&s.paths, &cfg.docker.studio);
     let cat = catalog::load(&s.paths).map_err(ApiError::from)?;
@@ -813,28 +813,16 @@ async fn resolve_studio_offer(
     pin_offer_id: Option<u64>,
     explicit: bool,
 ) -> Result<apexrouter_protocol::Offer, ApiError> {
-    let mut overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
+    let overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
     let mut result = search_unified(api, profile, &overrides)
         .await
         .map_err(ApiError::from)?;
-    if result.offers.is_empty() {
-        overrides = QueryOverrides::none().with_max_dph(max_usd).with_limit(80);
-        result = search_unified(api, profile, &overrides)
-            .await
-            .map_err(ApiError::from)?;
-    }
     vast::apply_favorites(state, &mut result, explicit);
-    let mut offers = result.offers;
-    // Prefer ≥40 GiB/card so 23k/32k MiB Comfy reservations fit (stock 24GB 4090s will not).
-    let fat: Vec<_> = offers
-        .iter()
-        .filter(|o| o.gpu_ram >= 40_000)
-        .cloned()
-        .collect();
-    let pool = if fat.is_empty() { offers } else { fat };
-
+    let offers = result.offers;
+    // An explicit offer_id is searched on the full ranked list, not the ≥40 GB pool
+    // (F046): a pin that happens to be a 24 GB card must still resolve.
     if let Some(oid) = pin_offer_id {
-        return pool.into_iter().find(|o| o.id == oid).ok_or_else(|| {
+        return offers.into_iter().find(|o| o.id == oid).ok_or_else(|| {
             ApiError::conflict(format!(
                 "offer {oid} is not in the current ranked page for profile `{}` \
                      (re-run `vast offers` — market rows churn)",
@@ -842,6 +830,13 @@ async fn resolve_studio_offer(
             ))
         });
     }
+    // Prefer ≥40 GiB/card so 23k/32k MiB Comfy reservations fit (stock 24GB 4090s will not).
+    let fat: Vec<_> = offers
+        .iter()
+        .filter(|o| o.gpu_ram >= 40_000)
+        .cloned()
+        .collect();
+    let pool = if fat.is_empty() { offers } else { fat };
     if let Some(mid) = machine_id {
         if let Some(o) = pool.iter().find(|o| o.machine_id == Some(mid)).cloned() {
             return Ok(o);

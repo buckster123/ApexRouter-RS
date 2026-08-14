@@ -1864,11 +1864,13 @@ apexrouter vast gpu-names [--json]
 apexrouter vast rent <offer-id|--auto> --profile P (--model-repo R --quant Q | --model-id M)
                      --max-hourly F --yes [--no-wait] [--dry-run]
 apexrouter vast ls [--orphans] [--json] | watch <id> | log <id> [-f] | diagnose <id>
-                   | restart-download <id> | park <id> --yes | wake <id> --yes
+                   | restart-download <id>                    | park <id> --yes | wake <id> --max-hourly F --yes
                    | forget <id> --yes | destroy <id> [--all] --yes
-apexrouter studio status [--json] | up --yes [--max-hourly F] [--recipe ID]
+apexrouter studio status [--json] | up --yes --max-hourly F [--recipe ID]
                          | down
+      # status is ReadState (daemon-optional). up/down are Mutate.
       # up resolves wake → converge → rent. down parks; it never destroys.
+      # --max-hourly is required on up (and on vast wake); there is no silent $1.50 default.
       # empty [docker] studio_digest is 409 before SpendApproval.
 apexrouter tunnel up <instance-id> | down [<id>] | status [--json]
 apexrouter approvals ls | grant <id> | deny <id>

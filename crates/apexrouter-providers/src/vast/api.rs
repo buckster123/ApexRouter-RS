@@ -510,7 +510,24 @@ impl VastApi for VastApiHttp {
 
     async fn instances(&self) -> Result<Vec<VastInstance>> {
         let body = self.send(Method::GET, "/instances/?owner=me", None).await?;
-        Ok(instances_from(&body))
+        let rows = instances_from(&body);
+        // A paginated or truncated envelope that names a larger `count`/`total` than
+        // the rows we parsed is a hard error: treating the missing boxes as gone
+        // would clear ledger rows for machines that still bill (F023).
+        if let Some(count) = body
+            .get("count")
+            .or_else(|| body.get("total"))
+            .and_then(Value::as_u64)
+        {
+            if (count as usize) > rows.len() {
+                return Err(Error::Other(format!(
+                    "vast instances list looks truncated: got {} of {count} — \
+                     refusing to treat missing rows as gone",
+                    rows.len()
+                )));
+            }
+        }
+        Ok(rows)
     }
 
     async fn instance(&self, id: InstanceId) -> Result<Option<VastInstance>> {

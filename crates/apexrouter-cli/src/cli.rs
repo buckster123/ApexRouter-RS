@@ -1028,6 +1028,9 @@ pub enum VastCmd {
         /// Required. There is no interactive prompt.
         #[arg(long)]
         yes: bool,
+        /// Ceiling $/hr. Required — a wake with no ceiling is an unbounded approval.
+        #[arg(long, value_name = "USD")]
+        max_hourly: f64,
     },
 }
 
@@ -1141,9 +1144,9 @@ pub enum StudioCmd {
         /// Required for any spending path.
         #[arg(long)]
         yes: bool,
-        /// Ceiling $/hr (still subject to the daemon hard ceiling). Default 1.50.
-        #[arg(long)]
-        max_hourly: Option<f64>,
+        /// Ceiling $/hr (still subject to the daemon hard ceiling). **Required.**
+        #[arg(long, value_name = "USD")]
+        max_hourly: f64,
         /// Recipe id (default `studio-96gb`).
         #[arg(long)]
         recipe: Option<String>,
@@ -1633,7 +1636,10 @@ impl Command {
                 TunnelCmd::Status(_) => Need::ReadState,
                 _ => Need::Mutate,
             },
-            Command::Studio { .. } => Need::Mutate,
+            Command::Studio { cmd } => match cmd {
+                StudioCmd::Status { .. } => Need::ReadState,
+                _ => Need::Mutate,
+            },
             Command::Vast { cmd } => match cmd {
                 // The cached listing: the ledger is a file, and a box that is billing must
                 // stay visible when the daemon is not running.
@@ -2170,6 +2176,14 @@ mod tests {
             "--yes"
         ])
         .is_err());
+        assert!(
+            Cli::try_parse_from(["apexrouter", "vast", "wake", "1", "--yes"]).is_err(),
+            "wake without --max-hourly is an unbounded approval"
+        );
+        assert!(
+            Cli::try_parse_from(["apexrouter", "studio", "up", "--yes"]).is_err(),
+            "studio up without --max-hourly is an unbounded approval"
+        );
     }
 
     #[test]
@@ -2190,6 +2204,11 @@ mod tests {
         assert_eq!(need(&["apexrouter", "usage"]), Need::ReadState);
         assert_eq!(need(&["apexrouter", "doctor"]), Need::ReadState);
         assert_eq!(need(&["apexrouter", "vast", "ls"]), Need::ReadState);
+        assert_eq!(need(&["apexrouter", "studio", "status"]), Need::ReadState);
+        assert_eq!(
+            need(&["apexrouter", "studio", "up", "--yes", "--max-hourly", "1.5"]),
+            Need::Mutate
+        );
         assert_eq!(need(&["apexrouter", "recipe", "ls"]), Need::ReadState);
         assert_eq!(need(&["apexrouter", "profile", "ls"]), Need::ReadState);
         assert_eq!(need(&["apexrouter", "migrate"]), Need::Pure);

@@ -70,10 +70,10 @@ impl Paths {
 
     /// The whole of [`resolve`](Self::resolve), with the environment injected.
     ///
-    /// Private on purpose: env vars stay the single resolution mechanism for callers.
-    /// Tests use this instead of mutating the process environment, which is global,
-    /// racy under `cargo test`'s thread pool, and would make two units' tests collide.
-    fn from_env(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Paths> {
+    /// `pub(crate)` so hermetic tests in this crate can resolve a `Paths` without mutating
+    /// the process environment, which is global and racy under `cargo test`'s thread pool.
+    /// Production callers still go through [`resolve`](Self::resolve).
+    pub(crate) fn from_env(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Paths> {
         // `dirs::home_dir()` reads $HOME first and falls back to the passwd database, so a
         // daemon started with a scrubbed environment still resolves. The injected lookup
         // wins so tests are hermetic.

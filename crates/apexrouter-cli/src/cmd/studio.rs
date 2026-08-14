@@ -3,17 +3,17 @@
 //! `apexrouter studio up | down | status [--json]`
 //!
 //! The one verb (STUDIO.md S1): up resolves wake → converge → rent. Down parks only.
-//! Money paths require `--yes` and a ceiling; status is free.
+//! Money paths require `--yes` and a required `--max-hourly`; status is `Need::ReadState`.
 
 use crate::cli::StudioCmd;
 use crate::cmd::Ctx;
-use crate::daemon::Need;
+use crate::daemon::{Need, Serving};
 use crate::render;
-use apexrouter_protocol::{JobRecord, ServedBy, StudioStatus, StudioUpPath, StudioUpRequest};
-
-/// Default hourly ceiling offered when the operator omits `--max-hourly`.
-/// Still subject to the daemon-side hard ceiling.
-const DEFAULT_MAX_HOURLY: f64 = 1.50;
+use apexrouter_core::store::Store;
+use apexrouter_protocol::{
+    JobRecord, ServedBy, ServiceLiveness, ServiceStatus, StudioStatus, StudioUpPath,
+    StudioUpRequest,
+};
 
 /// Run `apexrouter studio …`.
 ///
@@ -22,10 +22,21 @@ const DEFAULT_MAX_HOURLY: f64 = 1.50;
 pub async fn run(ctx: &Ctx, cmd: &StudioCmd) -> anyhow::Result<()> {
     match cmd {
         StudioCmd::Status { json } => {
-            let client = ctx.serving(Need::Mutate).await?.into_daemon()?;
-            let st: StudioStatus = client.get("/v1/studio").await?;
+            let serving = ctx.serving(Need::ReadState).await?;
+            let (st, served_by, stale) = match &serving {
+                Serving::Daemon(c) => (c.get("/v1/studio").await?, ServedBy::Daemon, false),
+                Serving::Offline(store) => (offline_studio_status(store)?, ServedBy::Offline, true),
+                Serving::None(_) => (
+                    offline_studio_status(&Store::new(ctx.paths.clone()))?,
+                    ServedBy::Offline,
+                    true,
+                ),
+            };
             if *json {
-                return render::print_json(ServedBy::Daemon, render::now_unix(), false, &st);
+                return render::print_json(served_by, render::now_unix(), stale, &st);
+            }
+            if stale {
+                render::print_offline_notice();
             }
             print_status(&st);
             Ok(())
@@ -39,8 +50,13 @@ pub async fn run(ctx: &Ctx, cmd: &StudioCmd) -> anyhow::Result<()> {
             json,
         } => {
             let client = ctx.serving(Need::Mutate).await?.into_daemon()?;
-            // Probe path first so we can refuse --yes-less with the right message.
+            // Probe path first so we can refuse --yes-less with the right message and so
+            // the operator sees the preview before any money moves.
             let preview: StudioStatus = client.get("/v1/studio").await?;
+            render::print_line(&format!(
+                "studio up preview: {} (ceiling ${max_hourly:.4}/hr)",
+                preview.summary
+            ));
             if !*yes {
                 anyhow::bail!("{}", up_needs_yes(&preview));
             }
@@ -51,7 +67,7 @@ pub async fn run(ctx: &Ctx, cmd: &StudioCmd) -> anyhow::Result<()> {
                     .transpose()
                     .map_err(|e| anyhow::anyhow!(e))?,
                 confirm: true,
-                max_usd_per_hour: max_hourly.unwrap_or(DEFAULT_MAX_HOURLY),
+                max_usd_per_hour: *max_hourly,
                 machine_id: *machine_id,
                 offer_id: *offer_id,
             };
@@ -93,24 +109,84 @@ pub async fn run(ctx: &Ctx, cmd: &StudioCmd) -> anyhow::Result<()> {
                     .map(|w| format!(" — disk held at ~${w:.2}/week"))
                     .unwrap_or_default()
             ));
-            render::print_line("wake with: apexrouter studio up --yes");
+            render::print_line("wake with: apexrouter studio up --yes --max-hourly N");
             Ok(())
         }
     }
 }
 
+/// Assemble a [`StudioStatus`] from `$STATE` alone. Phase, dph and probes are absent;
+/// `next_up_path` is conservative (Rent if no manifest, Converge if one exists — we cannot
+/// see the fleet, and must not claim a spending Wake).
+///
+/// # Errors
+/// A `$STATE` read failure.
+fn offline_studio_status(store: &Store) -> anyhow::Result<StudioStatus> {
+    let (studio, all_services, tunnels) = store.with_state_lock_shared(|| {
+        Ok((
+            store.load_studio()?,
+            store.load_services()?,
+            store.load_tunnels()?,
+        ))
+    })?;
+    let services: Vec<_> = match &studio {
+        Some(st) => all_services
+            .into_iter()
+            .filter(|svc| svc.instance_id == st.instance_id)
+            .collect(),
+        None => all_services,
+    };
+    let tunnels: Vec<_> = tunnels
+        .into_iter()
+        .filter(|t| {
+            studio
+                .as_ref()
+                .is_some_and(|st| t.spec.instance_id == st.instance_id)
+        })
+        .collect();
+    let service_status = services
+        .iter()
+        .map(|r| ServiceStatus {
+            record: r.clone(),
+            liveness: ServiceLiveness::Unknown,
+            observed_vram_mb: None,
+            last_probe_unix: 0,
+        })
+        .collect();
+    let (next_up_path, summary) = match &studio {
+        None => (
+            StudioUpPath::Rent,
+            "no studio recorded — `studio up` will rent (offline: start the daemon for live probes)"
+                .to_owned(),
+        ),
+        Some(st) => (
+            StudioUpPath::Converge,
+            format!(
+                "studio names instance {} — phase unknown offline; start the daemon for live probes",
+                st.instance_id
+            ),
+        ),
+    };
+    Ok(StudioStatus {
+        studio,
+        services,
+        service_status,
+        tunnels,
+        instance_phase: None,
+        dph_total: None,
+        next_up_path,
+        summary,
+    })
+}
+
 fn up_needs_yes(st: &StudioStatus) -> String {
     match st.next_up_path {
-        StudioUpPath::Wake => format!("{} — re-run with --yes [--max-hourly N]", st.summary),
+        StudioUpPath::Wake => format!("{} — re-run with --yes --max-hourly N", st.summary),
         StudioUpPath::Rent => format!(
-            "{} — re-run with --yes [--max-hourly N] (daemon ceiling still applies)",
+            "{} — re-run with --yes --max-hourly N (daemon ceiling still applies)",
             st.summary
         ),
         StudioUpPath::Converge => {
-            // Converge is free of new billing but still goes through the daemon job.
-            // Allow without --yes? S1 says one verb; converge does not spend. Still require
-            // Mutate. We'll allow without --yes for converge only by re-checking on server
-            // — actually our CLI always requires --yes for up for simplicity.
             format!("{} — re-run with --yes to converge tunnels", st.summary)
         }
     }

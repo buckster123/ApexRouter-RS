@@ -48,7 +48,10 @@ pub struct AppState {
     /// Resolved paths.
     pub paths: Paths,
     /// Hot-reloadable config. `SIGHUP` and `POST /v1/reload` swap it.
-    pub cfg: ArcSwap<Config>,
+    ///
+    /// `Arc` so the credential materialiser can watch the same swap without capturing
+    /// `AppState` (a cycle through the router).
+    pub cfg: Arc<ArcSwap<Config>>,
     /// Atomic state writes.
     pub store: Store,
     /// The request path.
@@ -95,9 +98,33 @@ impl AppState {
         // Same ring depth as the live-request log (1_000): counters are unbounded; the ring
         // inside Telemetry is only for `window()` aggregation helpers.
         let telemetry = Arc::new(Telemetry::new(tx.clone(), 1_000));
+        let cfg_store = Arc::new(ArcSwap::from_pointee(cfg));
+        let paths_for_hook = paths.clone();
+        let cfg_for_hook = Arc::clone(&cfg_store);
+        router
+            .registry()
+            .set_materialiser(Arc::new(move |b: &apexrouter_protocol::Backend| {
+                let cfg = cfg_for_hook.load_full();
+                match apexrouter_core::secret::materialise_backend_credential(
+                    &b.credential,
+                    &b.id,
+                    &cfg,
+                    &paths_for_hook,
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::debug!(
+                            backend = %b.id,
+                            error = %e,
+                            "credential materialise failed"
+                        );
+                        (None, b.credential.clone())
+                    }
+                }
+            }));
         AppState {
             paths,
-            cfg: ArcSwap::from_pointee(cfg),
+            cfg: cfg_store,
             store,
             router,
             tx,

@@ -52,8 +52,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -263,21 +264,30 @@ pub async fn proxy_handler(State(r): State<Router>, req: axum::extract::Request)
                     }
                 }
                 let (status, kind) = map_status(&e);
-                // Alias-known failures carry the alias (and Alias reason) so
-                // `X-ApexRouter-Route` is not `-|-` when we already know which route failed.
+                // Alias-known failures carry the alias so `X-ApexRouter-Route` is not `-|-`
+                // when we already know which route failed. NoHealthy reuses `park_reason`
+                // (F035): a client that named nothing must not be stamped `alias`.
                 let mark = match &e {
-                    RouteError::NoHealthy { alias } | RouteError::FilteredOut { alias, .. } => {
-                        Stamp {
-                            id: &id,
-                            alias: Some(alias),
-                            reason: Some(RouteReason::Alias),
-                            backend: None,
-                            attempts: 0,
-                            fallback: false,
-                            ingress,
-                            upstream: None,
-                        }
-                    }
+                    RouteError::NoHealthy { alias } => Stamp {
+                        id: &id,
+                        alias: Some(alias),
+                        reason: Some(park_reason(pk.model.as_deref(), alias)),
+                        backend: None,
+                        attempts: 0,
+                        fallback: false,
+                        ingress,
+                        upstream: None,
+                    },
+                    RouteError::FilteredOut { alias, .. } => Stamp {
+                        id: &id,
+                        alias: Some(alias),
+                        reason: Some(RouteReason::Alias),
+                        backend: None,
+                        attempts: 0,
+                        fallback: false,
+                        ingress,
+                        upstream: None,
+                    },
                     RouteError::NoRoute { .. } => Stamp::pre(&id, ingress),
                 };
                 return stamp(error_response(ingress, status, kind, &e.to_string()), mark);
@@ -285,21 +295,29 @@ pub async fn proxy_handler(State(r): State<Router>, req: axum::extract::Request)
         };
 
         // Rule 4: an exact upstream id on several backends. resolve() deliberately does not
-        // emit the one-shot Alert (it is sync and owns no bus); the handler does, once per
-        // dispatch, so operators see the collision without grepping response headers.
-        if matches!(plan.reason, RouteReason::ImplicitMulti) && r.events.receiver_count() > 0 {
+        // emit the Alert (it is sync and owns no bus). Warn every dispatch; the Event is
+        // one-shot per id per process so a busy implicit pin cannot flood the bus (F034).
+        if matches!(plan.reason, RouteReason::ImplicitMulti) {
             let model = pk.model.as_deref().unwrap_or("");
-            let _ = r.events.send(Event::Alert {
-                level: AlertLevel::Info,
-                message: format!(
-                    "model `{model}` matches more than one backend; using \
-                     [router] implicit_strategy — pin with `<backend_id>/{model}` or an alias"
-                ),
-                action: Some(format!(
-                    "apexrouter route set <alias> --target <backend_id>/{model}"
-                )),
-                id: format!("route.implicit_multi.{model}"),
-            });
+            let alert_id = format!("route.implicit_multi.{model}");
+            tracing::warn!(
+                model,
+                "model `{model}` matches more than one backend; using \
+                 [router] implicit_strategy — pin with `<backend_id>/{model}` or an alias"
+            );
+            if mark_implicit_multi_once(&alert_id) {
+                let _ = r.events.send(Event::Alert {
+                    level: AlertLevel::Info,
+                    message: format!(
+                        "model `{model}` matches more than one backend; using \
+                         [router] implicit_strategy — pin with `<backend_id>/{model}` or an alias"
+                    ),
+                    action: Some(format!(
+                        "apexrouter route set <alias> --target <backend_id>/{model}"
+                    )),
+                    id: alert_id,
+                });
+            }
         }
 
         let mut draft = RecordDraft {
@@ -738,6 +756,16 @@ impl Drop for ParkedAbort {
 /// The resolver's error does not carry it, and inventing `Alias` for a client that named
 /// nothing would be a small lie in a row an operator reads. The client either spelled the
 /// alias out — rule 1 — or landed there through the default, which is rule 5.
+/// Process-wide set of ImplicitMulti alert ids already emitted. Returns `true` the first
+/// time `id` is seen in this process.
+fn mark_implicit_multi_once(id: &str) -> bool {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    set.lock()
+        .map(|mut g| g.insert(id.to_owned()))
+        .unwrap_or(true)
+}
+
 fn park_reason(model: Option<&str>, alias: &Alias) -> RouteReason {
     match model {
         Some(m) if m == alias.as_str() => RouteReason::Alias,
@@ -1886,6 +1914,14 @@ mod tests {
 
     fn header<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
         resp.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[test]
+    fn implicit_multi_alert_is_one_shot_per_id() {
+        let id = format!("test.implicit_multi.{}.{}", std::process::id(), line!());
+        assert!(mark_implicit_multi_once(&format!("{id}.a")));
+        assert!(!mark_implicit_multi_once(&format!("{id}.a")));
+        assert!(mark_implicit_multi_once(&format!("{id}.b")));
     }
 
     // ---- wiring ----------------------------------------------------------------------------

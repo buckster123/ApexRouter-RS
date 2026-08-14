@@ -1234,11 +1234,20 @@ mod tests {
     // ---- fixtures ----------------------------------------------------------------------
 
     fn ctx() -> CheckCtx {
+        // Closed loopback + no legacy read: a live-dial template here once made
+        // authenticated calls to api.together.ai / console.vast.ai (F042).
+        let mut cfg = Config::default();
+        if let Some(p) = cfg.providers.get_mut("together") {
+            p.base_url = "http://127.0.0.1:1/v1".to_owned();
+            p.api_key_env = None;
+        }
+        cfg.vast.base_url = "http://127.0.0.1:1".to_owned();
+        cfg.compat.read_legacy_state = false;
         CheckCtx {
             // Resolution reads the ambient environment and touches nothing; no test here
-            // writes through `paths`.
+            // writes through `paths`. URLs above cannot dial out.
             paths: Paths::resolve().expect("paths"),
-            cfg: Arc::new(Config::default()),
+            cfg: Arc::new(cfg),
             http: reqwest::Client::new(),
             rig: None,
             proxy_url: None,

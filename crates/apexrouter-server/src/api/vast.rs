@@ -47,7 +47,7 @@ use apexrouter_protocol::{
 use apexrouter_providers::checks::{orphan_report, OrphanReport};
 use apexrouter_providers::vast::{
     constraint_failures, destroy_within, gpu_name_vocabulary, profile_to_query, restart_download,
-    sample_download, search_unified, watch_boot, QueryOverrides, VastApi,
+    sample_download, search_unified, watch_boot_every, QueryOverrides, VastApi,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -219,6 +219,10 @@ pub struct RentQuery {
     /// symmetry and changes nothing.
     #[serde(default)]
     pub no_wait: Option<bool>,
+    /// Operator ceiling for wake (and any other money verb that shares this query).
+    /// Required on `POST …/wake?confirm=true` — a wake with no ceiling is unbounded.
+    #[serde(default)]
+    pub max_usd_per_hour: Option<f64>,
 }
 
 /// `?tail=&follow=` on the instance log.
@@ -487,10 +491,19 @@ pub async fn reconcile_orphans(
     let live = api.instances().await.map_err(ApiError::from)?;
     let ledger = Ledger::open(&s.paths).map_err(ApiError::from)?;
     let active = ledger.active().map_err(ApiError::from)?;
+    let named = active.iter().filter(|r| r.instance_id.is_some()).count();
+    if live.is_empty() && named > 0 {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "vast_unreachable",
+            "vast instances list is empty while the ledger still names boxes — \
+             refusing to treat them as gone (truncated or failed list)",
+        ));
+    }
     let report = orphan_report(&active, &live);
 
     let mut cleared: Vec<u64> = Vec::new();
-    let mut unlinked_cleared = 0usize;
+    let unlinked_cleared = 0usize;
     for id in &report.stale {
         ledger
             .mark_gone(
@@ -503,25 +516,16 @@ pub async fn reconcile_orphans(
             .map_err(ApiError::from)?;
         cleared.push(*id);
     }
-    // Unlinked reservations (no instance id) — mark gone without an id so they leave active().
-    for row in active.iter().filter(|r| r.instance_id.is_none()) {
-        ledger
-            .mark_gone(
-                None,
-                format!(
-                    "reconcile: unresolved {:?} row seq {} cleared (no instance id)",
-                    row.state, row.seq
-                ),
-            )
-            .map_err(ApiError::from)?;
-        unlinked_cleared += 1;
-    }
+    // Unlinked reservations stay for `forget` after a human checks the console (F023).
+    // Auto-clearing them hid a create that never returned an id.
+    let unlinked_left = active.iter().filter(|r| r.instance_id.is_none()).count();
 
     Ok(Json(serde_json::json!({
         "cleared_stale": cleared,
         "cleared_unlinked": unlinked_cleared,
+        "unlinked_left": unlinked_left,
         "untracked_left": report.untracked,
-        "note": "untracked live instances are never auto-forgotten — they may still bill",
+        "note": "unlinked reservations are left for `forget`; untracked live instances are never auto-forgotten",
     }))
     .into_response())
 }
@@ -694,12 +698,13 @@ pub async fn rent(
     let ledger = Ledger::open(&s.paths).map_err(ApiError::from)?;
     let state = Arc::clone(&s);
     let max_boot = cfg.vast.max_boot_secs;
+    let poll_min = cfg.vast.poll_min_ms;
     let job = s.jobs.spawn_with("vast.rent", move |h| async move {
         h.progress(Some(5.0), "reserving before billing");
         let id = apexrouter_providers::vast::rent(api.as_ref(), &ledger, &req, approval, &state.tx)
             .await?;
         h.progress(Some(30.0), format!("instance {} created; booting", id.0));
-        let phase = watch_boot(api.as_ref(), id, max_boot, &state.tx).await?;
+        let phase = watch_boot_every(api.as_ref(), id, max_boot, poll_min, &state.tx).await?;
         if phase != apexrouter_protocol::BootPhase::Healthy {
             crate::fleet::poll_once(&state).await;
             h.progress(Some(100.0), format!("{phase:?}"));
@@ -1159,7 +1164,7 @@ pub async fn wake_instance(
                     kind: "confirmation_required".to_owned(),
                     message: format!(
                         "waking instance {} resumes billing at ${dph:.4}/hr — re-send \
-                         with ?confirm=true",
+                         with ?confirm=true&max_usd_per_hour=N",
                         id.0
                     ),
                     param: Some("confirm".to_owned()),
@@ -1172,6 +1177,36 @@ pub async fn wake_instance(
             })),
         )
             .into_response());
+    }
+
+    let max = q.max_usd_per_hour.filter(|m| m.is_finite() && *m > 0.0);
+    let Some(max) = max else {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": ErrorBody {
+                    kind: "confirmation_required".to_owned(),
+                    message: format!(
+                        "waking instance {} resumes billing at ${dph:.4}/hr — name \
+                         max_usd_per_hour (a wake with no ceiling is unbounded)",
+                        id.0
+                    ),
+                    param: Some("max_usd_per_hour".to_owned()),
+                    code: None,
+                },
+                "instance_id": id,
+                "dph_total": instance.dph_total,
+                "credit": credit,
+            })),
+        )
+            .into_response());
+    };
+    if dph > max {
+        return Err(ApiError::conflict(format!(
+            "instance {} live rate ${dph:.4}/hr exceeds max_usd_per_hour ${max:.4}",
+            id.0
+        ))
+        .with_param("max_usd_per_hour"));
     }
 
     let source = approval_source(&s, &q);

@@ -512,11 +512,9 @@ pub(crate) mod testkit {
         BackendKind, BackendLimits, CredentialSource, Health, Protocol, Provenance, UpstreamModel,
     };
     use apexrouter_providers::local::LocalProvisioner;
-    use arc_swap::ArcSwap;
     use std::net::SocketAddr;
     use std::sync::Mutex as StdMutex;
-    use std::time::Instant;
-    use tokio::sync::{broadcast, Mutex};
+    use tokio::sync::broadcast;
 
     /// `Paths::resolve()` reads the process environment, which is global. One mutex around
     /// "set `$APEXROUTER_HOME`, resolve, ensure the layout" makes a per-test state root safe
@@ -569,32 +567,26 @@ pub(crate) mod testkit {
     /// A whole daemon's worth of state on a private tempdir, minus the listeners.
     pub(crate) fn app(cfg: Config) -> Arc<AppState> {
         let paths = fresh_paths();
-        let cfg = Arc::new(cfg);
         let (tx, _rx) = broadcast::channel(256);
         let usage = UsageWriter::open(&paths, &cfg.compat).expect("usage writer");
-        let router = apexrouter_router::RouterInner::new(Arc::clone(&cfg), tx.clone(), usage);
+        let router = apexrouter_router::RouterInner::new(Arc::new(cfg.clone()), tx.clone(), usage);
         let supervisor = Arc::new(LocalProvisioner::new(
             paths.clone(),
-            (*cfg).clone(),
+            cfg.clone(),
             tx.clone(),
         ));
         let lock = DaemonLock::acquire(&paths).expect("daemon lock");
-        let telemetry = Arc::new(apexrouter_router::Telemetry::new(tx.clone(), 1_000));
-        Arc::new(AppState {
-            store: Store::new(paths.clone()),
+        let store = Store::new(paths.clone());
+        Arc::new(AppState::new(
             paths,
-            cfg: ArcSwap::new(cfg),
+            cfg,
+            store,
             router,
             tx,
             supervisor,
-            jobs: crate::jobs::JobRegistry::new(),
-            checks: Arc::new(Registry::new()),
-            started_at: Instant::now(),
-            lock: Arc::new(Mutex::new(lock)),
-            fleet: std::sync::RwLock::new(crate::state::FleetCache::default()),
-            telemetry,
-            service_status: Arc::new(crate::svc_prober::ServiceStatusCache::default()),
-        })
+            Arc::new(Registry::new()),
+            lock,
+        ))
     }
 
     /// The S-03 control plane, bound to an ephemeral loopback port. Returns the base URL.

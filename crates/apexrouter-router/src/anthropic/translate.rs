@@ -17,6 +17,7 @@
 //! | `stop_reason` ↔ `finish_reason` | `end_turn`↔`stop`, `max_tokens`↔`length`, `tool_use`↔`tool_calls` | both directions |
 //! | `usage.input_tokens`/`output_tokens` | `usage.prompt_tokens`/`completion_tokens` | rename only; **never recomputed, never estimated** |
 //! | `thinking` block | — | no equivalent. [`TranslateError::UnsupportedBlock`] |
+//! | top-level `thinking` | — | no equivalent. [`TranslateError::UnsupportedField`] — refused, not dropped |
 //!
 //! # Three decisions this file records rather than guesses
 //!
@@ -49,11 +50,12 @@
 //! turn 1 into a `400` on turn 2. So reasoning text is left out of the content, counted, and
 //! logged at `debug`. `ARCHITECTURE.md` §12 records the same decision.
 //!
-//! **Sampling knobs with no OpenAI spelling are dropped, not smuggled.** `top_k`, the
-//! top-level `thinking` budget, `container`, `mcp_servers` and `service_tier` have no field in
+//! **Sampling knobs with no OpenAI spelling are dropped, not smuggled.** `top_k`,
+//! `container`, `mcp_servers` and `service_tier` have no field in
 //! a `ChatCompletionRequest`. A strict upstream answers `400` for an unknown key, so passing
 //! them through would trade a slightly different sampler for a dead request. Every dropped key
-//! is logged at `debug`.
+//! is logged at `debug`. Top-level `thinking` is refused (`UnsupportedField`) — dropping it
+//! silently made clients believe a budget was honoured.
 
 use serde_json::{json, Map, Value};
 
@@ -84,6 +86,12 @@ pub enum TranslateError {
     UnsupportedBlock {
         /// The block's `type`.
         kind: String,
+    },
+    /// A top-level Messages field with no ChatCompletion spelling, e.g. `thinking`.
+    #[error("field {name:?} has no OpenAI equivalent")]
+    UnsupportedField {
+        /// The field name.
+        name: String,
     },
     /// The body did not match the Messages schema.
     #[error("malformed request at {at}: {why}")]
@@ -254,14 +262,16 @@ pub fn request_to_openai(body: &[u8], cfg: &AnthropicCfg) -> Result<Vec<u8>, Tra
         out.insert("user".to_owned(), user.clone());
     }
 
+    // Top-level `thinking` is a capability we do not have. Dropping it silently made
+    // clients believe a budget was honoured (F036). Refuse, naming the field.
+    if obj.get("thinking").is_some_and(|v| !v.is_null()) {
+        return Err(TranslateError::UnsupportedField {
+            name: "thinking".to_owned(),
+        });
+    }
+
     // ---- and the knobs that do not, said out loud -------------------------------------------------
-    for key in [
-        "top_k",
-        "thinking",
-        "container",
-        "mcp_servers",
-        "service_tier",
-    ] {
+    for key in ["top_k", "container", "mcp_servers", "service_tier"] {
         if obj.get(key).is_some_and(|v| !v.is_null()) {
             tracing::debug!(
                 key,
@@ -998,6 +1008,16 @@ mod tests {
             v.get("top_k").is_none(),
             "top_k has no ChatCompletion spelling and a strict upstream 400s on it"
         );
+    }
+
+    #[test]
+    fn a_top_level_thinking_field_is_refused_not_dropped() {
+        let body = r#"{"model":"auto","max_tokens":8,"thinking":{"type":"enabled","budget_tokens":1024},
+            "messages":[{"role":"user","content":"hi"}]}"#;
+        match request_to_openai(body.as_bytes(), &tools_off()) {
+            Err(TranslateError::UnsupportedField { name }) => assert_eq!(name, "thinking"),
+            other => panic!("expected UnsupportedField, got {other:?}"),
+        }
     }
 
     #[test]
