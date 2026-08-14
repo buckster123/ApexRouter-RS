@@ -5,9 +5,9 @@
 //!
 //! Three documented silent no-ops are fixed here: an `api_key` in a `together` body is now
 //! persisted as a `CredentialRef`; `local` now copies the instance's key; and a malformed
-//! instance JSON returns a JSON `400`, not an HTML 500. Provider probes run **concurrently**
-//! with a 3 s cap, where the Python ran them serially for ~8 s, and Together is detected
-//! from the **full credential chain**, not just `$TOGETHER_API_KEY`.
+//! instance JSON returns a JSON `400`, not an HTML 500. `/providers` is served from the
+//! compiled table and cached prober health — no filesystem I/O and no live probe on the
+//! request path (F020).
 //!
 //! `POST /switch` is a mutation and gets the mutation gate: unauthenticated `/switch` with
 //! an arbitrary `base_url` plus an injected key is a **credential-exfiltration primitive**,
@@ -32,15 +32,15 @@
 //! `Content-Type: text/plain` — needs nothing but the request's own headers, so it is
 //! enforced here too: defence in depth, and the reason this handler takes a `HeaderMap`.
 
-use crate::registry::BackendRegistry;
+use crate::registry::{BackendRegistry, LiveBackend};
 use crate::resolve::{RequestClass, UnknownModelPolicy};
+use crate::table::RoutingTable;
 use crate::Router;
 use apexrouter_core::config::{CompatCfg, Config};
 use apexrouter_core::error::Result;
 use apexrouter_core::paths::Paths;
-use apexrouter_core::secret::{store_user_credential, Secret};
+use apexrouter_core::secret::{self, store_user_credential, Secret};
 use apexrouter_core::store::Store;
-use apexrouter_core::{secret, upstream};
 use apexrouter_protocol::ModelRoute;
 use apexrouter_protocol::{
     Alias, Backend, BackendId, BackendKind, BackendLimits, BackendSelector, CredentialSource,
@@ -55,8 +55,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 /// The legacy name for a vast.ai backend. **`vast-gguf` stays on the wire** (§5.4).
 const P_VAST: &str = "vast-gguf";
@@ -72,10 +72,6 @@ const LEGACY_FALLBACK_TARGET: &str = "http://127.0.0.1:8800/v1";
 const TOGETHER_DEFAULT_BASE: &str = "https://api.together.ai/v1";
 /// Together's default model, as the Python hardcoded it.
 const TOGETHER_DEFAULT_MODEL: &str = "meta-llama/Llama-3.1-8B-Instruct-Turbo";
-
-/// The wall-clock cap on the whole `/providers` probe fan-out. The Python spent ~8 s here
-/// because it probed serially with 3 s + 5 s timeouts; these run concurrently.
-const PROBE_CAP: Duration = Duration::from_secs(3);
 
 /// `USER_HZ`. Linux fixes this at 100 for `/proc/<pid>/stat` field 22, whatever `CONFIG_HZ`
 /// says.
@@ -151,47 +147,33 @@ fn process_uptime_secs() -> f64 {
 
 /// The **exact** legacy JSON shape (`active`, `target`, `providers{}`, `local_instances[]`)
 /// plus additive `endpoints[]` and `routes[]`.
+///
+/// Served from the compiled table and cached live health. No `stat()`, no TOML, no
+/// `~/.vastai-gguf`, no live probe (F020).
 pub async fn legacy_providers(State(r): State<Router>) -> Json<Value> {
     note_legacy_providers();
     let cfg = r.cfg.load_full();
     let view = active_view(&r);
+    let lives = r.registry().all();
     let backends = r.registry().snapshot();
 
-    // The two legacy provider slots. Together's key comes from the FULL chain — the
-    // documented inconsistency (the Python looked only at $TOGETHER_API_KEY here) is fixed.
     let vast_url = vast_url(&view, &backends);
     let together_url = together_url(&cfg);
-    let together_key = together_credential(&cfg);
-
-    let (vast_available, together_available) = probe_pair(
-        &r.http,
-        &vast_url,
-        &together_url,
-        together_key.as_ref(),
-        PROBE_CAP,
-    )
-    .await;
-
-    let mut instances = match cfg.compat.read_legacy_state.then(legacy_instances_dir) {
-        Some(Some(dir)) => legacy_instances(&dir),
-        _ => Vec::new(),
-    };
-    merge_instances(&mut instances, live_instances(&backends));
 
     Json(providers_body(
         &view.provider,
         &view.target,
         &ProviderProbe {
             url: vast_url,
-            available: vast_available,
+            available: slot_available(&lives, is_vast),
         },
         &ProviderProbe {
             url: together_url,
-            available: together_available,
+            available: slot_available(&lives, is_together),
         },
-        instances,
+        live_instances(&lives),
         json_list(&backends),
-        load_routes_json(),
+        compiled_routes_json(&r.table()),
     ))
 }
 
@@ -226,37 +208,34 @@ fn providers_body(
     })
 }
 
-/// Probe both legacy providers **concurrently**, each bounded by `cap`.
-///
-/// Together is only probed when a credential resolved: an unauthenticated `GET /v1/models`
-/// against Together is a guaranteed 401, and reporting that as "unavailable" is the one
-/// piece of the legacy behaviour worth keeping.
-async fn probe_pair(
-    http: &reqwest::Client,
-    vast_url: &str,
-    together_url: &str,
-    together_key: Option<&Secret<String>>,
-    cap: Duration,
-) -> (bool, bool) {
-    let vast = probe_available(http, vast_url, None, cap);
-    let together = async {
-        match together_key {
-            Some(k) => probe_available(http, together_url, Some(k), cap).await,
-            None => false,
-        }
-    };
-    tokio::join!(vast, together)
+/// Cached health: accepting and the last prober verdict, never a live dial.
+fn slot_available(lives: &[Arc<LiveBackend>], pred: impl Fn(&Backend) -> bool) -> bool {
+    lives.iter().any(|live| {
+        let b = live.meta.load_full();
+        pred(&b) && live.accepting.load(Ordering::Relaxed) && b.health.is_routable()
+    })
 }
 
-/// One probe. `available` means "answered like an OpenAI-compatible upstream", which is
-/// strictly more than the legacy test (`curl` exiting 0, i.e. TCP+TLS connected).
-async fn probe_available(
-    http: &reqwest::Client,
-    base_url: &str,
-    cred: Option<&Secret<String>>,
-    cap: Duration,
-) -> bool {
-    upstream::probe(http, base_url, cred, cap).await.healthy
+/// Additive `routes[]` from the compiled table, not from a disk reread.
+fn compiled_routes_json(table: &RoutingTable) -> Vec<Value> {
+    let mut rows: Vec<Value> = table
+        .by_alias
+        .values()
+        .map(|r| {
+            json!({
+                "alias": r.alias.as_str(),
+                "targets": r.targets.iter().map(|t| json!({
+                    "backend": { "sel": "id", "value": t.backend.id.as_str() },
+                    "model": t.model,
+                    "weight": t.weight,
+                })).collect::<Vec<_>>(),
+                "strategy": r.strategy,
+                "is_default": r.is_default,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| a["alias"].as_str().cmp(&b["alias"].as_str()));
+    rows
 }
 
 /// Which URL to report for the `vast-gguf` slot: the live vast backend if there is one,
@@ -283,24 +262,6 @@ fn together_url(cfg: &Config) -> String {
         .filter(|s| !s.is_empty())
         .map(with_v1)
         .unwrap_or_else(|| TOGETHER_DEFAULT_BASE.to_owned())
-}
-
-/// Together's key, through the whole chain (`credentials.toml` → `api_key_file` →
-/// `~/.vastai-gguf/config.toml` → `$TOGETHER_API_KEY`).
-fn together_credential(cfg: &Config) -> Option<Secret<String>> {
-    let paths = Paths::resolve().ok()?;
-    let id = ProviderId::parse(P_TOGETHER).ok()?;
-    secret::resolve_provider(cfg, &paths, &id)
-        .ok()
-        .flatten()
-        .map(|c| c.secret)
-}
-
-/// `~/.vastai-gguf/local_instances`, when it can be resolved.
-fn legacy_instances_dir() -> Option<PathBuf> {
-    Paths::resolve()
-        .ok()
-        .map(|p| p.legacy().vastai_gguf.join("local_instances"))
 }
 
 /// The legacy glob, with the legacy error posture: a per-file failure is skipped, never
@@ -345,16 +306,19 @@ fn legacy_instances(dir: &Path) -> Vec<Value> {
 
 /// Our own local endpoints, rendered in the same three-key shape so the old TUI can read
 /// them alongside the legacy ones.
-fn live_instances(backends: &[Backend]) -> Vec<Value> {
-    backends
+fn live_instances(lives: &[Arc<LiveBackend>]) -> Vec<Value> {
+    lives
         .iter()
-        .filter(|b| matches!(b.kind, BackendKind::LocalLlama | BackendKind::LocalVllm))
-        .filter_map(|b| {
+        .filter_map(|live| {
+            let b = live.meta.load_full();
+            if !matches!(b.kind, BackendKind::LocalLlama | BackendKind::LocalVllm) {
+                return None;
+            }
             let port = url_port(&b.base_url)?;
             Some(json!({
                 "name": b.id.as_str(),
                 "port": port,
-                "running": b.health.is_routable(),
+                "running": live.accepting.load(Ordering::Relaxed) && b.health.is_routable(),
             }))
         })
         .collect()
@@ -385,18 +349,6 @@ fn json_list<T: serde::Serialize>(items: &[T]) -> Vec<Value> {
         .iter()
         .filter_map(|i| serde_json::to_value(i).ok())
         .collect()
-}
-
-/// The routing table's source of truth, as JSON. `/providers` must still answer on a bare
-/// machine, so an unreadable route file is an empty list rather than an error.
-fn load_routes_json() -> Vec<Value> {
-    let Ok(paths) = Paths::resolve() else {
-        return Vec::new();
-    };
-    match Store::new(paths).load_routes() {
-        Ok(rf) => json_list(&rf.routes),
-        Err(_) => Vec::new(),
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1254,8 +1206,7 @@ fn glob_match(pattern: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use apexrouter_core::config::RouterCfg;
 
     // ---- golden captures of the Python responses ----------------------------------------
     // Verbatim from `docs/port/05-proxy.md` §2, which was read out of
@@ -1439,90 +1390,6 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_cap_is_three_seconds() {
-        assert_eq!(PROBE_CAP, Duration::from_secs(3));
-    }
-
-    #[tokio::test]
-    async fn probes_run_concurrently_not_serially() {
-        // Two upstreams, each answering /health after 900 ms. Serial would take ~1.8 s.
-        async fn slow_upstream() -> MockServer {
-            let s = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path("/health"))
-                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(900)))
-                .mount(&s)
-                .await;
-            Mock::given(method("GET"))
-                .and(path("/v1/models"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
-                .mount(&s)
-                .await;
-            s
-        }
-        let (a, b) = tokio::join!(slow_upstream(), slow_upstream());
-        let key = Secret::new("tgp_test".to_owned());
-
-        let started = Instant::now();
-        let (vast_ok, together_ok) = probe_pair(
-            &reqwest::Client::new(),
-            &a.uri(),
-            &b.uri(),
-            Some(&key),
-            Duration::from_secs(3),
-        )
-        .await;
-        let elapsed = started.elapsed();
-
-        assert!(vast_ok && together_ok, "both upstreams answered 200");
-        assert!(
-            elapsed < Duration::from_millis(1700),
-            "the probes ran serially: {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_hanging_upstream_is_capped_and_reported_unavailable() {
-        let s = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/health"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
-            .mount(&s)
-            .await;
-
-        let started = Instant::now();
-        let ok = probe_available(
-            &reqwest::Client::new(),
-            &s.uri(),
-            None,
-            Duration::from_millis(300),
-        )
-        .await;
-        let elapsed = started.elapsed();
-
-        assert!(!ok, "a hanging upstream is not available");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "the cap was ignored: {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn together_without_a_credential_is_never_probed() {
-        let started = Instant::now();
-        let (_, together) = probe_pair(
-            &reqwest::Client::new(),
-            "http://127.0.0.1:1",
-            "http://127.0.0.1:1",
-            None,
-            Duration::from_secs(3),
-        )
-        .await;
-        assert!(!together);
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
     fn local_instances_are_globbed_and_junk_is_skipped() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
@@ -1554,11 +1421,31 @@ mod tests {
             "http://127.0.0.1:8101",
         );
         let mut rows = vec![json!({"name": "local-qwen35-9b", "port": 8100, "running": false})];
-        merge_instances(&mut rows, live_instances(&[b, other]));
+        let cfg = RouterCfg::default();
+        merge_instances(
+            &mut rows,
+            live_instances(&[LiveBackend::new(b, &cfg), LiveBackend::new(other, &cfg)]),
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["name"], json!("carnice-9b"));
         assert_eq!(rows[1]["port"], json!(8101));
         assert_eq!(keys(&rows[1]), ["name", "port", "running"]);
+    }
+
+    #[test]
+    fn providers_available_is_cached_health_not_a_live_probe() {
+        let cfg = RouterCfg::default();
+        let mut b = backend_fixture(BackendKind::Managed, "together", "https://api.together.ai");
+        b.health = Health::Ready {
+            since_unix: 1,
+            slots_busy: 0,
+            slots_total: 1,
+            tps_p50: None,
+        };
+        let live = LiveBackend::new(b, &cfg);
+        assert!(slot_available(&[Arc::clone(&live)], is_together));
+        live.accepting.store(false, Ordering::Relaxed);
+        assert!(!slot_available(&[live], is_together));
     }
 
     #[test]

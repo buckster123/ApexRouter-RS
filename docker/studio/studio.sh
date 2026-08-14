@@ -20,7 +20,7 @@
 #   HF_ENDPOINT         e.g. https://hf-mirror.com (disables hf_transfer)
 #   HF_TOKEN            gated repos
 #   # LLM (GGUF) — same contract as launch.sh when llm is enabled:
-#   MODEL_REPO / MODEL_QUANT / CTX / KV_TYPE / MODE / N_GPU_LAYERS / PARALLEL / FLASH_ATTN / EXTRA_ARGS
+#   MODEL_REPO / MODEL_QUANT / MODEL_FILE / CTX / KV_TYPE / MODE / N_GPU_LAYERS / PARALLEL / FLASH_ATTN / EXTRA_ARGS
 #   # Exact-file pulls for Comfy weights (skip if present and non-empty):
 #   #   STUDIO_FETCH_FILE="<source>|<repo>|<filename>|<dest_subdir>"
 #   # Repeated via STUDIO_FETCH_FILES with newlines, or call fetch_exact from a recipe onstart.
@@ -196,9 +196,19 @@ start_llm() {
     fetch_gguf
     local target_dir="${MODELS_DIR}/$(basename "${MODEL_REPO}")"
     local model_file
-    model_file="$(find "${target_dir}" -maxdepth 2 -name "*.gguf" \
-        | grep -iE "${MODEL_QUANT}" | grep -v mmproj | sort | head -n1 || true)"
-    [ -n "${model_file}" ] || die "no .gguf matching '${MODEL_QUANT}' in ${target_dir}"
+    if [ -n "${MODEL_FILE:-}" ]; then
+        if [ -f "${target_dir}/${MODEL_FILE}" ]; then
+            model_file="${target_dir}/${MODEL_FILE}"
+        else
+            model_file="$(find "${target_dir}" -maxdepth 2 -name "${MODEL_FILE}" | head -n1 || true)"
+        fi
+        [ -n "${model_file}" ] && [ -f "${model_file}" ] \
+            || die "MODEL_FILE '${MODEL_FILE}' not found under ${target_dir}"
+    else
+        model_file="$(find "${target_dir}" -maxdepth 2 -name "*.gguf" \
+            | grep -iE "${MODEL_QUANT}" | grep -v mmproj | sort | head -n1 || true)"
+        [ -n "${model_file}" ] || die "no .gguf matching '${MODEL_QUANT}' in ${target_dir}"
+    fi
 
     local CTX="${CTX:-65536}"
     local KV_TYPE="${KV_TYPE:-q8_0}"

@@ -140,6 +140,9 @@ impl UsageWriter {
         let mut file: &File = &self.file;
         file.write_all(line.as_bytes())
             .map_err(|source| self.io(source))?;
+        // Durable like the ledger: a crash between a finished request and the next
+        // rotation must not drop the row that `X-ApexRouter-Usage-Deferred` promised.
+        file.sync_all().map_err(|source| self.io(source))?;
 
         if let Some(mirror) = &self.mirror {
             if let Err(e) = append_legacy_mirror(mirror, &row) {
@@ -641,11 +644,18 @@ fn non_empty(s: &str) -> String {
 /// `estimated` at write time stays a guess forever, and says why.
 fn row_cost(row: &UsageRecord) -> CostEstimate {
     let usd = Money::from_usd(row.cost_usd);
-    if row.estimated == Some(true) {
+    // Only an explicit `estimated: false` is Metered. `None` is a legacy row that never
+    // recorded the distinction — treating it as Metered was a silent lie (F041).
+    if row.estimated != Some(false) {
         CostEstimate::Approximate {
             usd,
             source: PriceSource::ConfigTable,
-            assumption: "token counts were estimated, not reported by the upstream".to_owned(),
+            assumption: if row.estimated == Some(true) {
+                "token counts were estimated, not reported by the upstream".to_owned()
+            } else {
+                "usage row did not record whether tokens were metered; treated as approximate"
+                    .to_owned()
+            },
         }
     } else {
         CostEstimate::Metered {
@@ -897,7 +907,7 @@ mod tests {
             ttft_ms: None,
             tok_per_s: None,
             stream: None,
-            estimated: None,
+            estimated: Some(false),
             extra: serde_json::Map::new(),
         }
     }
@@ -1377,5 +1387,22 @@ mod tests {
         assert_eq!(empty.rows, 0);
         assert_eq!(empty.total_cost.usd(), Some(Money::ZERO));
         assert!(!empty.total_cost.is_guess());
+    }
+
+    #[test]
+    fn an_unflagged_estimated_none_row_is_approximate() {
+        let mut row = at(60, "together", 1.0);
+        row.estimated = None;
+        let s = aggregate(&[row], None, GroupBy::Provider);
+        assert!(s.total_cost.is_guess(), "{:?}", s.total_cost);
+        match &s.total_cost {
+            CostEstimate::Approximate { assumption, .. } => {
+                assert!(
+                    assumption.contains("did not record"),
+                    "assumption must name the missing flag: {assumption}"
+                );
+            }
+            other => panic!("expected Approximate, got {other:?}"),
+        }
     }
 }

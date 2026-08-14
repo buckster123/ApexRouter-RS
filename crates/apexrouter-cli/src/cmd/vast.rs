@@ -156,7 +156,11 @@ pub async fn run(ctx: &Ctx, cmd: &VastCmd) -> anyhow::Result<()> {
             Ok(())
         }
         VastCmd::Park { id, yes } => park(ctx, *id, *yes).await,
-        VastCmd::Wake { id, yes } => wake(ctx, *id, *yes).await,
+        VastCmd::Wake {
+            id,
+            yes,
+            max_hourly,
+        } => wake(ctx, *id, *yes, *max_hourly).await,
     }
 }
 
@@ -204,27 +208,38 @@ async fn park(ctx: &Ctx, id: u64, yes: bool) -> anyhow::Result<()> {
             .map(|w| format!(" at ~${w:.2}/week"))
             .unwrap_or_default()
     ));
-    render::print_line(&format!("wake it with: apexrouter vast wake {id} --yes"));
+    render::print_line(&format!(
+        "wake it with: apexrouter vast wake {id} --yes --max-hourly N"
+    ));
     Ok(())
 }
 
 /// `vast wake <id>` — restart a parked box. **Resumes the hourly bill.**
 ///
 /// # Errors
-/// A missing `--yes`, or a daemon/instance that will not start.
-async fn wake(ctx: &Ctx, id: u64, yes: bool) -> anyhow::Result<()> {
+/// A missing `--yes`, a live rate above `--max-hourly`, or a daemon/instance that will not start.
+async fn wake(ctx: &Ctx, id: u64, yes: bool, max_hourly: f64) -> anyhow::Result<()> {
     let client = ctx.serving(Need::Mutate).await?.into_daemon()?;
+    let live: Vec<VastInstance> = client.get("/v1/vast/instances").await?;
+    let dph = live.iter().find(|i| i.id.0 == id).and_then(|i| i.dph_total);
+    render::print_line(&format!(
+        "wake preview: instance {id} resumes billing{} (ceiling ${max_hourly:.4}/hr)",
+        dph.map(|d| format!(" at ${d:.4}/hr"))
+            .unwrap_or_else(|| " at an unpublished rate".into())
+    ));
     if !yes {
-        let live: Vec<VastInstance> = client.get("/v1/vast/instances").await?;
-        let dph = live.iter().find(|i| i.id.0 == id).and_then(|i| i.dph_total);
-        anyhow::bail!(
-            "waking instance {id} resumes billing{} — re-run with --yes",
-            dph.map(|d| format!(" at ${d:.4}/hr")).unwrap_or_default()
-        );
+        anyhow::bail!("re-run with --yes --max-hourly {max_hourly}");
+    }
+    if let Some(d) = dph {
+        if d > max_hourly {
+            anyhow::bail!("live rate ${d:.4}/hr exceeds --max-hourly ${max_hourly:.4}");
+        }
     }
     let job: serde_json::Value = client
         .post(
-            &format!("/v1/vast/instances/{id}/wake?confirm=true&source=cli"),
+            &format!(
+                "/v1/vast/instances/{id}/wake?confirm=true&source=cli&max_usd_per_hour={max_hourly}"
+            ),
             &serde_json::json!({}),
         )
         .await?;

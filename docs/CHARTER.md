@@ -315,3 +315,9 @@ one for reasoning.
   (2–4× 27B@256k + high-quant video + image), geo preference EU→Asia→USA, MiniMax-H3 as
   Comfy creative candidate, Qwen3.8 succession, FLUX.3 tracked until open weights. Implementation
   still follows STUDIO §5; this is charter only.
+- **2026-08-14** — **Credit gate is one hour of the approved rate, on purpose** (D10-adjacent;
+  audit F043). `SpendApproval::confirm` refuses when readable credit is less than one hour
+  at the requested `$/hr`. That is a floor against an immediately-unpayable bill, not a
+  burn-down forecast. An N-hour reserve (or a refuse-below-N-hours-of-runway rule) is a
+  future product choice and must be a dated amendment, not a silent tightening of this
+  gate. `credit: None` still never invents a refusal.

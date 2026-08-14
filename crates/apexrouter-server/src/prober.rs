@@ -28,14 +28,12 @@
 
 use crate::state::AppState;
 use apexrouter_core::config::{Config, RouterCfg};
-use apexrouter_core::secret::{resolve_credential, Secret};
 use apexrouter_core::upstream::{self, UpstreamProbe};
 use apexrouter_protocol::{
     Backend, BackendId, BootPhase, CredentialSource, Event, Health, UpstreamModel,
 };
 use apexrouter_router::LiveBackend;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,7 +110,7 @@ pub(crate) async fn probe_round(
         if !meta.enabled {
             continue;
         }
-        let cred = credential_for(&meta);
+        let cred = backend.materialised_credential();
         let base = meta.base_url.clone();
         work.push(async move {
             let probe = upstream::probe(http, &base, cred.as_ref(), timeout).await;
@@ -306,33 +304,6 @@ fn merge_models(previous: &[UpstreamModel], probed: &[UpstreamModel]) -> Vec<Ups
             }
         })
         .collect()
-}
-
-/// The credential this backend probes with, if any.
-///
-/// Only the two *described* sources are followed here. `Managed` and `Instance` name a store
-/// this module has no handle on — `credentials.toml` is keyed by provider id, and a minted
-/// per-instance key belongs to the endpoint record — so they are left to the provider
-/// surfaces in Stage 5 rather than guessed at. A local `llama-server` is `None`, which is
-/// the whole of mk1-core.
-fn credential_for(b: &Backend) -> Option<Secret<String>> {
-    let resolved = match &b.credential {
-        CredentialSource::Env { var } => resolve_credential(None, None, &[], Some(var)),
-        CredentialSource::File { path } => {
-            resolve_credential(None, Some(Path::new(path)), &[], None)
-        }
-        CredentialSource::None | CredentialSource::Managed { .. } | CredentialSource::Instance => {
-            return None
-        }
-    };
-    match resolved {
-        Ok(found) => found.map(|r| r.secret),
-        Err(e) => {
-            // Never the value, only that it could not be read.
-            tracing::debug!(backend = %b.id, error = %e, "probe credential unavailable");
-            None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -695,15 +666,22 @@ mod tests {
 
     #[test]
     fn only_described_credential_sources_are_followed() {
+        let cfg = RouterCfg::default();
         let mut b = backend("x", "http://127.0.0.1:1");
         b.credential = CredentialSource::None;
-        assert!(credential_for(&b).is_none());
+        assert!(LiveBackend::new(b.clone(), &cfg)
+            .materialised_credential()
+            .is_none());
         b.credential = CredentialSource::Instance;
-        assert!(credential_for(&b).is_none());
+        assert!(LiveBackend::new(b.clone(), &cfg)
+            .materialised_credential()
+            .is_none());
         b.credential = CredentialSource::Managed {
             store: "credentials.toml".to_owned(),
         };
-        assert!(credential_for(&b).is_none());
+        assert!(LiveBackend::new(b.clone(), &cfg)
+            .materialised_credential()
+            .is_none());
 
         let dir = tempfile::TempDir::new().expect("tempdir");
         let key = dir.path().join("k");
@@ -711,7 +689,9 @@ mod tests {
         b.credential = CredentialSource::File {
             path: key.display().to_string(),
         };
-        let found = credential_for(&b).expect("a key");
+        let found = LiveBackend::new(b, &cfg)
+            .materialised_credential()
+            .expect("a key");
         assert_eq!(found.expose(), "sk-from-a-file");
     }
 

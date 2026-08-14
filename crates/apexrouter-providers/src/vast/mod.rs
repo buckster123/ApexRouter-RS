@@ -19,7 +19,7 @@ pub mod rent;
 pub mod stall;
 
 pub use api::{FixtureCall, FixtureCreate, FixtureVast, VastApi, VastApiHttp};
-pub use boot::{watch_boot, watch_boot_on_expire, WatchdogExpire};
+pub use boot::{watch_boot, watch_boot_every, watch_boot_on_expire, WatchdogExpire};
 pub use offers::{
     constraint_failures, gpu_name_vocabulary, offer_matches, profile_to_query, search_unified,
     QueryOverrides,

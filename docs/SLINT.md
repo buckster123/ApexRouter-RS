@@ -284,3 +284,15 @@ grep above is deliberately about colour only.) Wiring these into CI means adding
 `apexrouter-slint` job with `libfontconfig1-dev` and the Slint toolchain — a real cost, and the
 whole point of charter decision **D12** (`docs/CHARTER.md`) is that the ordinary build never pays
 it. So the honest position is: these are hand-checked invariants, and this is the checklist.
+
+---
+
+## 9. PENDING — park / wake / studio (audit F048)
+
+The crate is out of `default-members` (D12). The web UI, CLI and MCP already speak
+`/v1/studio*`, `park`, `wake`, `forget` and `tunnel`. Slint does **not**: there is no studio
+panel, no park/wake action, and no spend-gate screen for those verbs.
+
+Do not start a Slint campaign from a hygiene pass. Add the screens when the GUI campaign
+resumes, against the same control-plane routes the other three surfaces already use. Until
+then this gap is **PENDING**, not a missing mount.

@@ -183,9 +183,7 @@ pub(crate) mod testkit {
     use apexrouter_core::store::Store;
     use apexrouter_core::usage::UsageWriter;
     use apexrouter_providers::local::LocalProvisioner;
-    use arc_swap::ArcSwap;
     use std::path::Path;
-    use std::time::Instant;
 
     /// A state and its tempdir, kept together so the directory outlives the test.
     pub(crate) struct Harness {
@@ -299,22 +297,17 @@ pub(crate) mod testkit {
         // An empty rig, installed rather than scanned, so a snapshot never shells out.
         supervisor.set_rig(apexrouter_protocol::RigSnapshot::default());
         let lock = DaemonLock::acquire(&paths).expect("daemon lock");
-        let telemetry = Arc::new(apexrouter_router::Telemetry::new(tx.clone(), 1_000));
-        let state = Arc::new(AppState {
-            store: Store::new(paths.clone()),
+        let store = Store::new(paths.clone());
+        let state = Arc::new(AppState::new(
             paths,
-            cfg: ArcSwap::from_pointee(cfg),
+            cfg,
+            store,
             router,
             tx,
             supervisor,
-            jobs: crate::jobs::JobRegistry::new(),
-            checks: Arc::new(Registry::new()),
-            started_at: Instant::now(),
-            lock: Arc::new(tokio::sync::Mutex::new(lock)),
-            fleet: std::sync::RwLock::new(crate::state::FleetCache::default()),
-            telemetry,
-            service_status: std::sync::Arc::new(crate::svc_prober::ServiceStatusCache::default()),
-        });
+            Arc::new(Registry::new()),
+            lock,
+        ));
         Harness { state, dir }
     }
 }

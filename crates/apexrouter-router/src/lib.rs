@@ -47,8 +47,8 @@ pub mod telemetry;
 
 pub use handler::{proxy_handler, proxy_router};
 pub use registry::{
-    BackendRegistry, LiveBackend, Parked, WarmRegistry, WarmSlot, WarmWindow,
-    DEFAULT_WARM_QUEUE_MAX,
+    BackendRegistry, CredentialMaterialiser, LiveBackend, Parked, WarmRegistry, WarmSlot,
+    WarmWindow, DEFAULT_WARM_QUEUE_MAX,
 };
 pub use resolve::{Candidate, Plan, RequestClass, RouteError, UnknownModelPolicy};
 pub use table::{RoutingTable, TableBuilder};

@@ -22,10 +22,10 @@ for spec in "${specs[@]}"; do
         git clone "https://github.com/${repo}.git" "${dest}"
     fi
     if [ "${ref}" != "${repo}" ] && [ -n "${ref}" ]; then
-        git -C "${dest}" fetch --depth 1 origin "${ref}" || true
-        git -C "${dest}" checkout "${ref}" || true
+        git -C "${dest}" fetch --depth 1 origin "${ref}"
+        git -C "${dest}" checkout "${ref}"
     fi
     if [ -f "${dest}/requirements.txt" ]; then
-        /opt/comfy-venv/bin/pip install --no-cache-dir -r "${dest}/requirements.txt" || true
+        /opt/comfy-venv/bin/pip install --no-cache-dir -r "${dest}/requirements.txt"
     fi
 done

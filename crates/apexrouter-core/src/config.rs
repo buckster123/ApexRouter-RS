@@ -215,6 +215,12 @@ pub struct RouterCfg {
     /// receives, so opting in stays a choice, not a default.
     pub request_usage: String,
     /// Prompts are NEVER stored unless this is on.
+    ///
+    /// **Parsed and documented; not applied in mk1** — the same tombstone as
+    /// [`RouterCfg::request_usage`]. No request-path body capture exists, and inventing
+    /// one is a product decision (what is stored, where, under which lock, how it is
+    /// redacted). A config that already names the key must still load. There is no
+    /// outbound-extra allowlist either; that key is not in this schema.
     pub capture_bodies: bool,
     /// Append a row to `usage.jsonl` per request.
     pub log_usage: bool,

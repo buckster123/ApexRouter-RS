@@ -19,7 +19,7 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::paths::Paths;
-use apexrouter_protocol::{CredentialSource, ProviderId};
+use apexrouter_protocol::{BackendId, CredentialSource, ProviderId};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -255,6 +255,58 @@ pub fn resolve_provider(
 /// `fsync` → `rename` → `fsync(dir)`) and the mode is set at `OpenOptions` time.
 pub fn store_user_credential(paths: &Paths, id: &ProviderId, key: Secret<String>) -> Result<()> {
     put_credential(&paths.credentials_file(), id.as_str(), key.expose())
+}
+
+/// Materialise the credential a backend will present, at upsert — never on the request path.
+///
+/// `Env`/`File` follow the described source. `Managed` walks [`resolve_provider`] keyed by
+/// `backend_id` (Together's id is `"together"`). `Instance` reads
+/// `$STATE/endpoints/<id>.key`. The returned [`CredentialSource`] is the link that actually
+/// produced the secret, so a snapshot can display what the proxy materialised (F019/F021).
+///
+/// # Errors
+/// A named key file the operator configured is unreadable, or `credentials.toml` will not
+/// parse. A merely absent source is `Ok((None, src))`.
+pub fn materialise_backend_credential(
+    src: &CredentialSource,
+    backend_id: &BackendId,
+    cfg: &Config,
+    paths: &Paths,
+) -> Result<(Option<Secret<String>>, CredentialSource)> {
+    match src {
+        CredentialSource::None => Ok((None, CredentialSource::None)),
+        CredentialSource::Env { var } => match resolve_credential(None, None, &[], Some(var))? {
+            Some(r) => Ok((Some(r.secret), r.source)),
+            None => Ok((None, src.clone())),
+        },
+        CredentialSource::File { path } => {
+            match resolve_credential(None, Some(Path::new(path)), &[], None)? {
+                Some(r) => Ok((Some(r.secret), r.source)),
+                None => Ok((None, src.clone())),
+            }
+        }
+        CredentialSource::Managed { .. } => {
+            let Ok(pid) = ProviderId::parse(backend_id.as_str()) else {
+                return Ok((None, src.clone()));
+            };
+            match resolve_provider(cfg, paths, &pid)? {
+                Some(r) => Ok((Some(r.secret), r.source)),
+                None => Ok((None, src.clone())),
+            }
+        }
+        CredentialSource::Instance => {
+            let key = paths.endpoints_dir().join(format!("{backend_id}.key"));
+            match read_key_file(&key, false)? {
+                Some(v) => Ok((
+                    Some(Secret::new(v)),
+                    CredentialSource::File {
+                        path: key.display().to_string(),
+                    },
+                )),
+                None => Ok((None, src.clone())),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -882,6 +934,62 @@ api_key  = "sk-other"
         assert_eq!(default_env_var("together"), "TOGETHER_API_KEY");
         assert_eq!(default_env_var("vast-gguf"), "VAST_GGUF_API_KEY");
         assert_eq!(default_env_var("deep.infra"), "DEEP_INFRA_API_KEY");
+    }
+
+    fn paths_under(dir: &Path) -> Paths {
+        let home = dir.to_path_buf();
+        let state = dir.join("state");
+        let no_legacy = dir.join("no-legacy");
+        Paths::from_env(&|k| match k {
+            "HOME" => Some(home.clone().into()),
+            "APEXROUTER_HOME" => Some(state.clone().into()),
+            "APEXROUTER_LOCALROUTER_DIR" => Some(no_legacy.clone().into()),
+            _ => None,
+        })
+        .expect("paths")
+    }
+
+    #[test]
+    fn materialise_follows_managed_and_instance_without_touching_real_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = paths_under(dir.path());
+        fs::create_dir_all(paths.state()).expect("mkdir state");
+        fs::create_dir_all(paths.endpoints_dir()).expect("mkdir endpoints");
+        let mut cfg = Config::default();
+        cfg.compat.read_legacy_state = false;
+
+        let together = ProviderId::parse("together").expect("id");
+        store_user_credential(&paths, &together, Secret::new("sk-managed-together".into()))
+            .expect("store");
+        let bid = BackendId::parse("together").expect("id");
+        let (secret, source) = materialise_backend_credential(
+            &CredentialSource::Managed {
+                store: "credentials.toml".into(),
+            },
+            &bid,
+            &cfg,
+            &paths,
+        )
+        .expect("managed");
+        assert_eq!(secret.expect("present").expose(), "sk-managed-together");
+        assert!(
+            matches!(source, CredentialSource::Managed { ref store } if store == CREDENTIAL_STORE),
+            "{source:?}"
+        );
+
+        let inst = BackendId::parse("vast-123").expect("id");
+        write(
+            &paths.endpoints_dir().join(format!("{inst}.key")),
+            "sk-instance-key\n",
+        );
+        let (secret, source) =
+            materialise_backend_credential(&CredentialSource::Instance, &inst, &cfg, &paths)
+                .expect("instance");
+        assert_eq!(secret.expect("present").expose(), "sk-instance-key");
+        assert!(
+            matches!(source, CredentialSource::File { .. }),
+            "{source:?}"
+        );
     }
 
     #[test]

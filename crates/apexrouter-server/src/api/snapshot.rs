@@ -17,8 +17,8 @@ use apexrouter_core::config::Config;
 use apexrouter_core::secret;
 use apexrouter_core::usage::{self, GroupBy};
 use apexrouter_protocol::{
-    Alert, AlertLevel, CredentialSource, Event, Money, ProviderId, ProviderStatus, ProxyStatus,
-    ServedBy, Snapshot, Totals, UsageRecord, ValidationReport, PRODUCT, VERSION,
+    Alert, AlertLevel, BackendId, CredentialSource, Event, Money, ProviderId, ProviderStatus,
+    ProxyStatus, ServedBy, Snapshot, Totals, UsageRecord, ValidationReport, PRODUCT, VERSION,
 };
 use axum::extract::State;
 use axum::routing::{get, post};
@@ -262,22 +262,36 @@ fn totals(rows: &[UsageRecord], now: i64, fleet: &crate::state::FleetCache) -> T
 
 /// Managed providers, **without probing them**.
 ///
-/// `credential_present` walks the full chain (`credentials.toml` → `api_key_file` → the
-/// legacy `~/.vastai-gguf/config.toml` → the env var), which is the documented
-/// inconsistency `ARCHITECTURE.md` §6.1 fixes for `/providers`; doing it here as well means
-/// the dashboard and the legacy endpoint cannot disagree. No socket is opened.
+/// When a live backend with this provider id exists, the source is the one the proxy
+/// materialised at upsert (F021). Otherwise this walks the disk chain — facts, not the
+/// request path. No socket is opened.
 fn providers(cfg: &Config, state: &Arc<AppState>) -> Vec<ProviderStatus> {
-    let registry = state.router.registry().snapshot();
+    let registry = state.router.registry();
+    let snap = registry.snapshot();
     let mut out = Vec::with_capacity(cfg.providers.len());
     for (id, pcfg) in &cfg.providers {
         let pid = match ProviderId::parse(id) {
             Ok(p) => p,
             Err(_) => continue,
         };
-        let resolved = secret::resolve_provider(cfg, &state.paths, &pid)
-            .ok()
-            .flatten();
-        let models_cached: u32 = registry
+        let live = BackendId::parse(id).ok().and_then(|bid| registry.get(&bid));
+        let (credential, credential_present) = if let Some(live) = live {
+            (
+                live.materialised_source(),
+                live.materialised_credential().is_some(),
+            )
+        } else {
+            let resolved = secret::resolve_provider(cfg, &state.paths, &pid)
+                .ok()
+                .flatten();
+            (
+                resolved
+                    .as_ref()
+                    .map_or(CredentialSource::None, |r| r.source.clone()),
+                resolved.is_some(),
+            )
+        };
+        let models_cached: u32 = snap
             .iter()
             .filter(|b| b.id.as_str() == pid.as_str())
             .map(|b| u32::try_from(b.models.len()).unwrap_or(u32::MAX))
@@ -285,10 +299,8 @@ fn providers(cfg: &Config, state: &Arc<AppState>) -> Vec<ProviderStatus> {
         out.push(ProviderStatus {
             id: pid,
             base_url: pcfg.base_url.clone(),
-            credential: resolved
-                .as_ref()
-                .map_or(CredentialSource::None, |r| r.source.clone()),
-            credential_present: resolved.is_some(),
+            credential,
+            credential_present,
             models_cached,
             last_ok_unix: None,
             last_error: None,

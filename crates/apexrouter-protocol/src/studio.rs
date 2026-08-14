@@ -329,7 +329,11 @@ pub fn studio_96gb_services() -> Vec<ServiceSpec> {
             env: BTreeMap::new(),
             health: ServiceHealthProbe::OpenAiModels,
             routing: ServiceRouting::OpenAi {
-                alias: Some(Alias::parse("studio-llm").expect("alias")),
+                alias: Some({
+                    const S: &str = "studio-llm";
+                    const _: () = assert!(crate::ids::slug_is_valid(S));
+                    Alias::from_seed(S)
+                }),
             },
             fit: None,
             local_port: None,

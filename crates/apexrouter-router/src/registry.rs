@@ -74,10 +74,15 @@ pub struct LiveBackend {
     pub breaker: Breaker,
     /// Per-backend retry budget, so a struggling backend cannot be amplified into a storm.
     pub retry_bucket: TokenBucket,
-    /// Resolved bearer for `Env`/`File` credentials, materialised at upsert so the request
-    /// path never does filesystem or env I/O. `Managed`/`Instance` stay `None` here — the
-    /// supervisor puts those on the description when it builds the backend.
+    /// Resolved bearer, materialised at upsert so the request path never does filesystem
+    /// or env I/O. `Env`/`File` always land here; `Managed`/`Instance` land when a
+    /// [`CredentialMaterialiser`] is installed on the registry (the daemon does this).
     pub credential: ArcSwap<Option<Secret<String>>>,
+    /// The source that actually produced [`Self::credential`], for snapshots (F021).
+    pub credential_source: ArcSwap<CredentialSource>,
+    /// Optional hook copied from the registry. `None` in unit tests that construct via
+    /// [`LiveBackend::new`].
+    materialiser: ArcSwap<Option<CredentialMaterialiser>>,
     /// The router's **own** in-flight counter — `/slots` 501s on `--no-slots` builds.
     pub inflight: AtomicU32,
     /// False while draining.
@@ -106,8 +111,16 @@ fn unpoison<T>(r: Result<T, std::sync::PoisonError<T>>) -> T {
     r.unwrap_or_else(|p| p.into_inner())
 }
 
+/// A hook that materialises `Managed`/`Instance` credentials at upsert.
+///
+/// Installed by the daemon (`AppState::new`) so the router crate never calls
+/// `Paths::resolve()` — tests would otherwise hit the real `$HOME`.
+pub type CredentialMaterialiser =
+    Arc<dyn Fn(&Backend) -> (Option<Secret<String>>, CredentialSource) + Send + Sync>;
+
 /// Materialise Env/File credentials into memory. Called at upsert, **not** on the request
-/// path — invariant 2 forbids `stat`/`read` under a chat completion.
+/// path — invariant 2 forbids `stat`/`read` under a chat completion. `Managed`/`Instance`
+/// stay `None` unless a [`CredentialMaterialiser`] is installed.
 fn materialise_credential(src: &CredentialSource) -> Option<Secret<String>> {
     let raw = match src {
         CredentialSource::Env { var } => std::env::var(var).ok()?,
@@ -132,6 +145,7 @@ impl LiveBackend {
         let accepting = b.enabled;
         let models: Vec<String> = b.models.iter().map(|m| m.id.clone()).collect();
         let credential = materialise_credential(&b.credential);
+        let source = b.credential.clone();
         Arc::new(LiveBackend {
             id,
             meta: ArcSwap::from_pointee(b),
@@ -139,6 +153,8 @@ impl LiveBackend {
             breaker: Breaker::default(),
             retry_bucket: TokenBucket::new(cfg.retry_budget_per_min),
             credential: ArcSwap::from_pointee(credential),
+            credential_source: ArcSwap::from_pointee(source),
+            materialiser: ArcSwap::from_pointee(None),
             inflight: AtomicU32::new(0),
             accepting: AtomicBool::new(accepting),
             latency: LatencyEwma::default(),
@@ -153,9 +169,28 @@ impl LiveBackend {
     /// Credentials are re-materialised so a rotated env var or key file lands on the next
     /// upsert without a request-path re-read.
     pub fn update_meta(&self, b: Backend) {
-        self.credential
-            .store(Arc::new(materialise_credential(&b.credential)));
+        self.apply_credential(&b);
         self.meta.store(Arc::new(b));
+    }
+
+    /// The bearer materialised at the last upsert, if any.
+    pub fn materialised_credential(&self) -> Option<Secret<String>> {
+        (**self.credential.load()).clone()
+    }
+
+    /// The source that produced [`Self::materialised_credential`].
+    pub fn materialised_source(&self) -> CredentialSource {
+        (**self.credential_source.load()).clone()
+    }
+
+    fn apply_credential(&self, b: &Backend) {
+        let hook = self.materialiser.load_full();
+        let (secret, source) = match hook.as_ref() {
+            Some(h) => h(b),
+            None => (materialise_credential(&b.credential), b.credential.clone()),
+        };
+        self.credential.store(Arc::new(secret));
+        self.credential_source.store(Arc::new(source));
     }
 
     /// Grow or shrink the concurrency permit pool in place.
@@ -241,16 +276,40 @@ impl LatencyEwma {
 }
 
 /// Every live backend, by id. Survives table recompiles.
-#[derive(Default)]
 pub struct BackendRegistry {
     /// The one lock. Held for map operations only — never across an `await`.
     inner: RwLock<HashMap<BackendId, Arc<LiveBackend>>>,
+    /// Optional Managed/Instance materialiser. Installed once at daemon start.
+    materialiser: ArcSwap<Option<CredentialMaterialiser>>,
+}
+
+impl Default for BackendRegistry {
+    fn default() -> Self {
+        BackendRegistry {
+            inner: RwLock::new(HashMap::new()),
+            materialiser: ArcSwap::from_pointee(None),
+        }
+    }
 }
 
 impl BackendRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         BackendRegistry::default()
+    }
+
+    /// Install the Managed/Instance materialiser and rematerialise every live backend.
+    ///
+    /// Called from `AppState::new` before reconcile, so the first upsert already sees it.
+    /// Rematerialising existing rows covers testkits that upsert before the hook lands.
+    pub fn set_materialiser(&self, hook: CredentialMaterialiser) {
+        let boxed = Arc::new(Some(hook));
+        self.materialiser.store(Arc::clone(&boxed));
+        for live in self.all() {
+            live.materialiser.store(Arc::clone(&boxed));
+            let meta = live.meta.load_full();
+            live.apply_credential(&meta);
+        }
     }
 
     /// Insert or update. **REUSES live state** when the id is already known.
@@ -261,15 +320,20 @@ impl BackendRegistry {
     /// undisturbed. The drain flag and the prober's model index are live state and are left
     /// exactly as they were.
     pub fn upsert(&self, b: Backend, cfg: &RouterCfg) -> Arc<LiveBackend> {
+        let hook = self.materialiser.load_full();
         let mut g = unpoison(self.inner.write());
         if let Some(existing) = g.get(&b.id) {
             let live = Arc::clone(existing);
+            live.materialiser.store(Arc::clone(&hook));
             let permits = desired_permits(&b, cfg);
             live.update_meta(b);
             live.resize_semaphore(permits);
             return live;
         }
         let live = LiveBackend::new(b, cfg);
+        live.materialiser.store(hook);
+        let meta = live.meta.load_full();
+        live.apply_credential(&meta);
         g.insert(live.id.clone(), Arc::clone(&live));
         live
     }
@@ -968,6 +1032,37 @@ mod tests {
         // A later call finishes the shrink now that the permits are back.
         live.resize_semaphore(1);
         assert_eq!(live.sem.available_permits(), 1);
+    }
+
+    #[test]
+    fn upsert_uses_the_materialiser_hook_for_managed() {
+        let reg = BackendRegistry::new();
+        let secret = Secret::new("sk-hook".into());
+        let held = secret.clone();
+        reg.set_materialiser(Arc::new(move |b| {
+            if matches!(b.credential, CredentialSource::Managed { .. }) {
+                (
+                    Some(held.clone()),
+                    CredentialSource::Managed {
+                        store: "hook".into(),
+                    },
+                )
+            } else {
+                (None, b.credential.clone())
+            }
+        }));
+        let mut b = backend("together", Some(1));
+        b.credential = CredentialSource::Managed {
+            store: "credentials.toml".into(),
+        };
+        let live = reg.upsert(b, &RouterCfg::default());
+        assert_eq!(
+            live.materialised_credential().expect("hook").expose(),
+            "sk-hook"
+        );
+        assert!(
+            matches!(live.materialised_source(), CredentialSource::Managed { store } if store == "hook")
+        );
     }
 
     #[test]

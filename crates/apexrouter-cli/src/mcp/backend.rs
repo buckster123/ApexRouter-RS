@@ -1732,6 +1732,9 @@ mod remote {
             "/v1/vast/instances/{}/wake?confirm=true&source=mcp",
             seg(&id)
         );
+        if let Some(max) = arg_f64(a, "max_usd_per_hour") {
+            path.push_str(&format!("&max_usd_per_hour={max}"));
+        }
         if let Some(a) = arg_str(a, "approval") {
             path.push_str("&approval=");
             path.push_str(&a);

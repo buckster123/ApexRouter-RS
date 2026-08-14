@@ -14,11 +14,10 @@
 
 use super::{persist_manual_backends, recompile, register_backend, ApiError, ApiResult};
 use crate::state::AppState;
-use apexrouter_core::secret::Secret;
 use apexrouter_core::upstream;
 use apexrouter_protocol::{
-    Backend, BackendId, BackendKind, BackendLimits, BootPhase, CredentialSource, EndpointSpec,
-    Event, Health, NodeSpec, Provenance, UpstreamModel,
+    Backend, BackendId, BackendKind, BackendLimits, BootPhase, EndpointSpec, Event, Health,
+    NodeSpec, Provenance, UpstreamModel,
 };
 use apexrouter_providers::Provisioner;
 use axum::extract::{Path, Query, State};
@@ -240,8 +239,14 @@ pub(super) async fn probe_into_record(
     state: &Arc<AppState>,
     id: &str,
 ) -> Result<Backend, ApiError> {
-    let mut b = lookup(state, id)?;
-    let cred = credential_for(&b.credential).await;
+    let parsed = parse_id(id)?;
+    let live = state
+        .router
+        .registry()
+        .get(&parsed)
+        .ok_or_else(|| ApiError::not_found(format!("backend {id}")))?;
+    let mut b = live.meta.load_full().as_ref().clone();
+    let cred = live.materialised_credential();
     let found = upstream::probe(super::http(), &b.base_url, cred.as_ref(), PROBE_TIMEOUT).await;
 
     let now = super::now_unix();
@@ -472,22 +477,6 @@ fn strip_v1(url: &str) -> String {
         s = stripped.trim_end_matches('/');
     }
     s.to_owned()
-}
-
-/// Turn a `CredentialSource` **description** back into a usable key, for a probe.
-///
-/// `Managed` and `Instance` return `None` here: the first belongs to S-07's provider
-/// plumbing and the second to the vast provisioner, and guessing at either would be a
-/// credential this module invented.
-async fn credential_for(src: &CredentialSource) -> Option<Secret<String>> {
-    let raw = match src {
-        CredentialSource::None => return None,
-        CredentialSource::Env { var } => std::env::var(var).ok()?,
-        CredentialSource::File { path } => tokio::fs::read_to_string(path).await.ok()?,
-        CredentialSource::Managed { .. } | CredentialSource::Instance => return None,
-    };
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| Secret::new(trimmed.to_owned()))
 }
 
 /// Tail a file forever, one SSE event per batch of new lines.
