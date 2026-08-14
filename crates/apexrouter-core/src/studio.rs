@@ -7,10 +7,16 @@
 //!
 //! Budgets stay **per-device, never summed**. One process, one card.
 
+use crate::error::{Error, Result};
+use crate::fit::fit;
 use apexrouter_protocol::{
-    DeviceBudget, ServiceRuntime, ServiceSpec, StudioBudget, StudioDeviceBudget, VramBudget,
+    DeviceBudget, FitInput, FitVerdict, GgufMeta, KvType, ServiceRouting, ServiceRuntime,
+    ServiceSpec, SplitMode, SplitPlan, StudioBudget, StudioDeviceBudget, VramBudget,
 };
 use std::collections::BTreeMap;
+
+/// R3 planning size for Qwen3.6-27B Q5 — ~20 GiB on disk, not a parsed GGUF.
+pub const QWEN36_27B_Q5_WEIGHTS_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Default headroom held back on every device after Comfy reservations, MiB.
 ///
@@ -136,12 +142,96 @@ pub fn studio_96gb_device_caps() -> Vec<(String, u64)> {
     vec![("0".into(), 48 * 1024), ("1".into(), 48 * 1024)]
 }
 
+/// Planning-only GGUF header for the seed 27B Q5. Not a parsed file — the weights live
+/// on the rented box. Good enough for `fit()` to see GPU0's remainder (S7).
+pub fn qwen36_27b_q5_meta() -> GgufMeta {
+    GgufMeta {
+        arch: "qwen3".into(),
+        n_layer: 64,
+        n_head_kv: 8,
+        n_embd_head_k: 128,
+        n_embd_head_v: 128,
+        n_ctx_train: 262_144,
+        full_attn_layers: None,
+        n_expert: None,
+        quant_desc: Some("Q5_K_M".into()),
+    }
+}
+
+/// Run [`studio_budget`] then [`fit`] for every OpenAI service, writing [`ServiceSpec::fit`].
+///
+/// Each OpenAI lane is solved against **its own devices only** — never the sum of the
+/// pair. A 27B that fits the dual-48GB total but not GPU0-after-Wan is a refuse.
+///
+/// # Errors
+/// [`Error::Invalid`] when any OpenAI lane [`FitVerdict::WontFit`].
+pub fn plan_openai_services(
+    services: &mut [ServiceSpec],
+    device_capacity: &[(String, u64)],
+    headroom_mb: u64,
+    weights_bytes: u64,
+    gguf: &GgufMeta,
+) -> Result<StudioBudget> {
+    let (budget, full_vram) = studio_budget(device_capacity, services, headroom_mb);
+    for svc in services.iter_mut() {
+        if !matches!(svc.routing, ServiceRouting::OpenAi { .. }) {
+            continue;
+        }
+        let mut vram = full_vram.clone();
+        if !svc.devices.is_empty() {
+            vram.devices
+                .retain(|d| svc.devices.iter().any(|want| want == &d.device));
+        }
+        let input = FitInput {
+            weights_bytes,
+            gguf: gguf.clone(),
+            budget: vram,
+            want_ctx: None,
+            want_parallel: Some(1),
+            want_kv: Some(KvType::Q8_0),
+            split: SplitPlan {
+                devices: svc.devices.clone(),
+                mode: SplitMode::Layer,
+                main_gpu: None,
+                tensor_split: None,
+            },
+            batch: None,
+        };
+        let plan = fit(&input);
+        match &plan.verdict {
+            FitVerdict::Fits { .. } | FitVerdict::Tight { .. } => {}
+            FitVerdict::NeedsOffload { layers_on_gpu } => {
+                return Err(Error::Invalid {
+                    what: format!("studio service `{}`", svc.name),
+                    why: format!(
+                        "only {layers_on_gpu} layers fit the remainder on devices {:?} — \
+                         a 27B + Wan reservation cannot steal GPU1 or spill to host RAM",
+                        svc.devices
+                    ),
+                });
+            }
+            FitVerdict::WontFit { short_by_mb } => {
+                return Err(Error::Invalid {
+                    what: format!("studio service `{}`", svc.name),
+                    why: format!(
+                        "does not fit the remainder on devices {:?} (short {short_by_mb} MiB) — \
+                         a 27B + Wan reservation cannot steal GPU1",
+                        svc.devices
+                    ),
+                });
+            }
+        }
+        svc.fit = Some(plan);
+    }
+    Ok(budget)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use apexrouter_protocol::{
-        studio_96gb_services, ServiceHealthProbe, ServiceRouting, ServiceRuntime, ServiceSpec,
-        STUDIO_IMAGE_PORT, STUDIO_VIDEO_PORT,
+        studio_96gb_services, FitVerdict, ServiceHealthProbe, ServiceRouting, ServiceRuntime,
+        ServiceSpec, STUDIO_IMAGE_PORT, STUDIO_VIDEO_PORT,
     };
     use std::collections::BTreeMap;
 
@@ -213,5 +303,55 @@ mod tests {
         let (plan, _) = studio_budget(&[("1".into(), 48 * 1024)], &services, 1_024);
         assert_eq!(plan.devices[0].free_for_llm_mb, 0);
         assert!(plan.notes.iter().any(|n| n.contains("exceed")));
+    }
+
+    #[test]
+    fn fit_sees_gpu0_remainder_not_the_sum_of_the_pair() {
+        let mut services = studio_96gb_services();
+        let caps = studio_96gb_device_caps();
+        let budget = plan_openai_services(
+            &mut services,
+            &caps,
+            DEFAULT_STUDIO_HEADROOM_MB,
+            QWEN36_27B_Q5_WEIGHTS_BYTES,
+            &qwen36_27b_q5_meta(),
+        )
+        .expect("20 GiB Q5 fits GPU0 after Wan");
+        let gpu0 = budget.devices.iter().find(|d| d.device == "0").expect("0");
+        assert_eq!(gpu0.free_for_llm_mb, 48 * 1024 - 23_000 - 1_024);
+        let llm = services.iter().find(|s| s.name == "llm").expect("llm");
+        let plan = llm.fit.as_ref().expect("fit persisted");
+        assert!(
+            matches!(
+                plan.verdict,
+                FitVerdict::Fits { .. } | FitVerdict::Tight { .. }
+            ),
+            "{:?}",
+            plan.verdict
+        );
+        // The solver must not have been handed GPU1's free VRAM as extra room.
+        assert!(
+            plan.why
+                .iter()
+                .any(|l| l.contains("over 1 ") && l.contains("25128")),
+            "why should name GPU0's remainder only: {:?}",
+            plan.why
+        );
+
+        // 40 GiB exceeds GPU0 remainder (~25 GiB). fit() would NeedsOffload (not WontFit)
+        // and a summed pair has ~42 GiB usable — refuse either way; do not spend GPU1.
+        let err = plan_openai_services(
+            &mut studio_96gb_services(),
+            &caps,
+            DEFAULT_STUDIO_HEADROOM_MB,
+            40 * 1024 * 1024 * 1024,
+            &qwen36_27b_q5_meta(),
+        )
+        .expect_err("must not spend GPU1 on the llm");
+        assert!(
+            err.to_string().contains("does not fit")
+                || err.to_string().contains("cannot steal GPU1"),
+            "{err}"
+        );
     }
 }

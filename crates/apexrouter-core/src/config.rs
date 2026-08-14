@@ -417,6 +417,12 @@ pub struct DockerCfg {
     pub vllm: String,
     /// Multi-service studio image (llama-server + ComfyUI). See `docs/STUDIO.md` S6.
     pub studio: String,
+    /// Image digest (`sha256:…`) pinned before any `ImageType::Studio` rent.
+    ///
+    /// Empty means the tag is unpublished — `studio up` refuses rather than creating a
+    /// contract against a 401 pull (audit F015).
+    #[serde(default)]
+    pub studio_digest: String,
 }
 
 impl Default for DockerCfg {
@@ -426,6 +432,7 @@ impl Default for DockerCfg {
             builder: "ghcr.io/buckster123/vastai-gguf:builder".to_owned(),
             vllm: "ghcr.io/buckster123/vastai-gguf:vllm".to_owned(),
             studio: "ghcr.io/buckster123/vastai-studio:cu128".to_owned(),
+            studio_digest: String::new(),
         }
     }
 }

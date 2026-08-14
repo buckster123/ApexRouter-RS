@@ -1465,6 +1465,26 @@ function backendCard(b) {
 // panel: Fleet & cost
 // ---------------------------------------------------------------------------------------
 
+/** The typed-confirmation plan for waking a parked box (resumes the hourly bill). */
+function wakeInstancePlan(id) {
+  const inst = ((S.snap && S.snap.instances) || []).find((i) => i.id === id);
+  const dph = inst && inst.dph_total != null ? inst.dph_total : null;
+  const credit = S.snap && S.snap.totals && S.snap.totals.vast_credit != null ? S.snap.totals.vast_credit : null;
+  return {
+    title: "Wake instance " + id,
+    danger: true,
+    word: "wake",
+    lines: [
+      ["instance", String(id) + (inst && inst.gpu_name ? " · " + (inst.num_gpus || 1) + "× " + inst.gpu_name : "")],
+      ["rate", dph === null ? "unknown — daemon will refuse" : usd(dph, 3) + "/hr"],
+      ["credit now", credit !== null ? usd(credit) : "unknown"],
+      ["burn-down", dph && credit ? (credit / dph).toFixed(1) + " h at this rate" : "unknown"],
+    ],
+    confirmLabel: "Wake and resume billing",
+    run: () => act("/v1/vast/instances/" + id + "/wake?confirm=true&source=web_ui", { method: "POST" }, "waking — resumes the hourly bill"),
+  };
+}
+
 /** The typed-confirmation plan for destroying a rented box. */
 function destroyInstancePlan(id) {
   const inst = ((S.snap && S.snap.instances) || []).find((i) => i.id === id);
@@ -1657,7 +1677,7 @@ function instanceCard(i, adopted) {
   );
   add(acts, btn("Tunnel", "⇄", "btn-sm", () => act("/v1/vast/instances/" + i.id + "/tunnel", { method: "POST" }, "tunnel opening")));
   if (phase.parked) {
-    add(acts, btn("Wake", "▶", "btn-sm", () => act("/v1/vast/instances/" + i.id + "/wake?confirm=true&source=web_ui", { method: "POST" }, "waking — resumes the hourly bill")));
+    add(acts, btn("Wake", "▶", "btn-sm", () => confirmMoney(wakeInstancePlan(i.id))));
   } else {
     add(acts, btn("Park", "⏸", "btn-sm", () => act("/v1/vast/instances/" + i.id + "/park", { method: "POST" }, "parking — GPUs released, disk held")));
   }

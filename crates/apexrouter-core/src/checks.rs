@@ -271,7 +271,7 @@ fn normalise(s: &str) -> String {
 }
 
 /// The checks that need nothing but this machine: `creds.*`, `ports.*`, `builds.*`,
-/// `devices.*`, `models.*`, `state.writable`, `legacy.migration`.
+/// `devices.*`, `models.*`, `state.writable`, `legacy.migration`, `studio.image`.
 ///
 /// Registration order is display order: credentials, then listeners, then the rig, then
 /// state, then the legacy install.
@@ -308,6 +308,7 @@ pub fn local_checks() -> Vec<Arc<dyn Check>> {
         Arc::new(ModelsDiscovered),
         Arc::new(StateWritable),
         Arc::new(LegacyMigration),
+        Arc::new(StudioImageDigest),
     ]
 }
 
@@ -843,6 +844,51 @@ impl Check for LegacyMigration {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// studio.image
+// ---------------------------------------------------------------------------------------
+
+/// Is the studio image pinned to a digest, or is `studio up` about to rent a 401 tag?
+struct StudioImageDigest;
+
+#[async_trait]
+impl Check for StudioImageDigest {
+    fn id(&self) -> CheckId {
+        CheckId::from("studio.image")
+    }
+    fn label(&self) -> &str {
+        "studio image digest is pinned"
+    }
+    fn needs(&self) -> CheckNeeds {
+        CheckNeeds::Local
+    }
+    async fn run(&self, ctx: &CheckCtx) -> CheckResult {
+        let digest = ctx.cfg.docker.studio_digest.trim();
+        if digest.is_empty() {
+            return result(
+                &self.id(),
+                self.label(),
+                CheckStatus::Fail,
+                format!(
+                    "[docker] studio_digest is empty — `studio up` will refuse rather than \
+                     rent {} (unpublished tag, audit F015)",
+                    ctx.cfg.docker.studio
+                ),
+                Some(
+                    "build and push docker/studio, then set [docker] studio_digest = \"sha256:…\"",
+                ),
+            );
+        }
+        result(
+            &self.id(),
+            self.label(),
+            CheckStatus::Pass,
+            format!("{}@{digest}", ctx.cfg.docker.studio),
+            None,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,6 +1288,7 @@ mod tests {
                 "models.discovered",
                 "state.writable",
                 "legacy.migration",
+                "studio.image",
             ]
         );
     }
@@ -1444,5 +1491,17 @@ mod tests {
     fn a_duration_longer_than_u32_millis_saturates() {
         assert_eq!(millis(Duration::from_millis(1500)), 1500);
         assert_eq!(millis(Duration::from_secs(60 * 60 * 24 * 365)), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn studio_image_fails_when_the_digest_is_unpinned() {
+        let empty = run_local("studio.image", &ctx()).await;
+        assert_eq!(empty.status, CheckStatus::Fail, "{}", empty.detail);
+        assert!(empty.detail.contains("studio_digest"), "{}", empty.detail);
+
+        let mut cfg = ctx().cfg.as_ref().clone();
+        cfg.docker.studio_digest = "sha256:abc".into();
+        let pinned = run_local("studio.image", &ctx_with(cfg)).await;
+        assert_eq!(pinned.status, CheckStatus::Pass, "{}", pinned.detail);
     }
 }

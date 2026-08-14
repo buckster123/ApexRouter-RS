@@ -187,13 +187,14 @@ fn install_provider_clients(state: &Arc<AppState>) {
 
     // The tunnel supervisor needs no credential — it shells out to `ssh` — so it is always
     // installed, and `GET /v1/tunnels` answers an empty list rather than a `503`.
-    api::vast::install_tunnels(Some(Arc::new(
-        apexrouter_providers::ssh::TunnelSupervisor::new(
-            state.paths.clone(),
-            (*cfg).clone(),
-            state.tx.clone(),
-        ),
-    )));
+    // Spawn `supervise` here (audit F010): the reconnect loop lived only in ssh.rs tests.
+    let tunnels = Arc::new(apexrouter_providers::ssh::TunnelSupervisor::new(
+        state.paths.clone(),
+        (*cfg).clone(),
+        state.tx.clone(),
+    ));
+    tokio::spawn(Arc::clone(&tunnels).supervise());
+    api::vast::install_tunnels(Some(tunnels as Arc<dyn api::vast::Tunnels>));
 }
 
 /// Steps 1–5 of ARCHITECTURE §1.3: the layout, the bind-exposure refusal, the owner record,
@@ -444,6 +445,25 @@ pub async fn reconcile_on_start(state: &Arc<AppState>) -> anyhow::Result<()> {
         state.router.registry().upsert(b, &cfg.router);
     }
     tracing::info!(backends = count, "reconciled");
+
+    if let Err(e) = api::studio::drop_orphan_studio_routes(state) {
+        tracing::warn!(error = %e, "could not drop orphan studio-* routes");
+        state.alert(
+            AlertLevel::Warning,
+            "reconcile.studio.routes",
+            format!("empty studio.json but studio-* routes could not be dropped: {e}"),
+        );
+    }
+    match api::studio::studio_port_conflicts(state) {
+        Ok(conflicts) => {
+            for (port, msg) in conflicts {
+                state.alert(AlertLevel::Critical, &format!("studio.port.{port}"), msg);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not check studio port reclaim");
+        }
+    }
 
     arm_table(state, &cfg);
     Ok(())

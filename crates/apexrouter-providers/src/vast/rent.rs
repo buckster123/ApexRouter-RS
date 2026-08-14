@@ -363,22 +363,32 @@ async fn rent_resolved(
     tx: &broadcast::Sender<Event>,
 ) -> Result<InstanceId> {
     let offer_id = offer.id;
-    let offer_rate = Money::from_usd(offer.dph_total);
-    if offer_rate > approval.max_usd_per_hour() {
+    // GPU `dph_total` plus the disk the create call will actually send. Search-time
+    // GPU rate alone is how a $1.20 approval created a 2000 GB box that parked at
+    // $2.92/hr (audit F002).
+    let all_in = all_in_hourly(offer, req.launch.disk_gb)?;
+    let all_in_rate = Money::from_usd(all_in);
+    if all_in_rate > approval.max_usd_per_hour() {
         return Err(Error::Invalid {
             what: "rent request".to_owned(),
             why: format!(
-                "offer {offer_id} bills {offer_rate}/hr but the approval covers only {}/hr",
-                approval.max_usd_per_hour()
+                "offer {offer_id} bills {all_in_rate}/hr all-in (GPU ${:.4}/hr + {disk} GB \
+                 disk) but the approval covers only {}/hr",
+                offer.dph_total,
+                approval.max_usd_per_hour(),
+                disk = req.launch.disk_gb
             ),
         });
     }
-    if offer.dph_total > req.max_usd_per_hour {
+    if all_in > req.max_usd_per_hour {
         return Err(Error::Invalid {
             what: "rent request".to_owned(),
             why: format!(
-                "offer {offer_id} bills ${:.4}/hr, above the request ceiling of ${:.4}/hr",
-                offer.dph_total, req.max_usd_per_hour
+                "offer {offer_id} bills ${all_in:.4}/hr all-in (GPU ${:.4}/hr + {disk} GB \
+                 disk), above the request ceiling of ${:.4}/hr",
+                offer.dph_total,
+                req.max_usd_per_hour,
+                disk = req.launch.disk_gb
             ),
         });
     }
@@ -389,10 +399,12 @@ async fn rent_resolved(
     let _ = tx.send(Event::LogLine {
         source: LogSource::Daemon,
         line: format!(
-            "vast: reserving offer {offer_id} at ${:.4}/hr (approved up to {}/hr via {:?})",
+            "vast: reserving offer {offer_id} at ${all_in:.4}/hr all-in \
+             (GPU ${:.4}/hr + {disk} GB; approved up to {}/hr via {:?})",
             offer.dph_total,
             approval.max_usd_per_hour(),
-            approval.source()
+            approval.source(),
+            disk = req.launch.disk_gb
         ),
     });
 
@@ -548,6 +560,15 @@ pub async fn destroy_within(
     Ok(())
 }
 
+/// Hours in a mean Gregorian year — same basis as [`weekly_disk_usd`].
+const HOURS_PER_YEAR: f64 = 365.25 * 24.0;
+
+/// Disk size at or above which a missing `storage_cost` is a refuse, not a guess.
+///
+/// Ordinary GGUF rents (80–250 GB) still compare GPU `dph_total` when the offer omits
+/// storage. Studio-scale disks without a published rate are how F002 billed.
+const LARGE_DISK_GB: u32 = 500;
+
 /// What a parked box keeps costing per week, when the row prices its own disk
 /// (`storage_cost` $/GB/month × allocated GB, re-based to a week).
 ///
@@ -556,7 +577,45 @@ pub async fn destroy_within(
 pub fn weekly_disk_usd(inst: &VastInstance) -> Option<f64> {
     let per_gb_month = inst.storage_cost.filter(|c| c.is_finite() && *c >= 0.0)?;
     let gb = inst.disk_space.filter(|g| g.is_finite() && *g > 0.0)?;
-    Some(per_gb_month * gb * 12.0 / 365.25 * 7.0)
+    storage_hourly_usd(per_gb_month, gb).map(|hourly| hourly * 24.0 * 7.0)
+}
+
+/// Storage component of the live hourly bill: `$ / GB / month` × GB, re-based to an hour.
+pub fn storage_hourly_usd(storage_cost_per_gb_month: f64, disk_gb: f64) -> Option<f64> {
+    if !storage_cost_per_gb_month.is_finite() || storage_cost_per_gb_month < 0.0 {
+        return None;
+    }
+    if !disk_gb.is_finite() || disk_gb < 0.0 {
+        return None;
+    }
+    Some(storage_cost_per_gb_month * disk_gb * 12.0 / HOURS_PER_YEAR)
+}
+
+/// GPU `dph_total` plus the storage the create call will actually send.
+///
+/// A large disk (`>= 500` GB) with no published `storage_cost` is a refuse: guessing $0
+/// is how a $1.20 approval created a 2000 GB box (audit F002). Smaller disks still
+/// compare GPU rate alone when the offer omits storage, matching recorded GGUF fixtures.
+///
+/// # Errors
+/// A studio-scale disk on an offer that will not name its storage price.
+pub fn all_in_hourly(offer: &Offer, disk_gb: u32) -> Result<f64> {
+    let gpu = offer.dph_total;
+    match offer
+        .storage_cost
+        .and_then(|c| storage_hourly_usd(c, f64::from(disk_gb)))
+    {
+        Some(storage) => Ok(gpu + storage),
+        None if disk_gb >= LARGE_DISK_GB => Err(Error::Invalid {
+            what: "rent request".to_owned(),
+            why: format!(
+                "offer {} does not publish storage_cost and the launch asks for {disk_gb} GB \
+                 — refusing rather than guessing the disk bill",
+                offer.id
+            ),
+        }),
+        None => Ok(gpu),
+    }
 }
 
 /// Park one box: release the GPUs, keep the disk. **Not** a destroy — the instance stays
@@ -673,19 +732,35 @@ pub async fn wake(
         .instance(id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("vast instance {}", id.0)))?;
-    if let Some(dph) = inst.dph_total {
-        if Money::from_usd(dph) > approval.max_usd_per_hour() {
-            return Err(Error::Invalid {
-                what: "vast instance".to_owned(),
-                why: format!(
-                    "instance {} bills {}/hr but the approval covers only {}/hr",
-                    id.0,
-                    Money::from_usd(dph),
-                    approval.max_usd_per_hour()
-                ),
-            });
-        }
+    let dph = inst.dph_total.ok_or_else(|| Error::Invalid {
+        what: "vast instance".to_owned(),
+        why: format!(
+            "instance {} does not publish dph_total — refusing to wake at an unknown rate",
+            id.0
+        ),
+    })?;
+    if Money::from_usd(dph) > approval.max_usd_per_hour() {
+        return Err(Error::Invalid {
+            what: "vast instance".to_owned(),
+            why: format!(
+                "instance {} bills {}/hr but the approval covers only {}/hr",
+                id.0,
+                Money::from_usd(dph),
+                approval.max_usd_per_hour()
+            ),
+        });
     }
+
+    // Ledger before the billing PUT (invariant 4). A crash between them must not
+    // leave GPUs arming with the row still `Parked` (audit F013).
+    ledger.append(&row(
+        id,
+        LedgerState::WakeRequested,
+        Some(&inst),
+        None,
+        CostEstimate::Unknown,
+        format!("wake requested for instance {}", id.0),
+    ))?;
 
     api.set_target_state(id, true).await?;
 
@@ -968,18 +1043,23 @@ impl Provisioner for VastProvisioner {
             .instance(spec.instance_id)
             .await?
             .ok_or_else(|| Error::NotFound(format!("vast instance {}", spec.instance_id.0)))?;
-        if let Some(dph) = inst.dph_total {
-            if Money::from_usd(dph) > approval.max_usd_per_hour() {
-                return Err(Error::Invalid {
-                    what: "vast instance".to_owned(),
-                    why: format!(
-                        "instance {} bills {}/hr but the approval covers only {}/hr",
-                        spec.instance_id.0,
-                        Money::from_usd(dph),
-                        approval.max_usd_per_hour()
-                    ),
-                });
-            }
+        let dph = inst.dph_total.ok_or_else(|| Error::Invalid {
+            what: "vast instance".to_owned(),
+            why: format!(
+                "instance {} does not publish dph_total — refusing to attach at an unknown rate",
+                spec.instance_id.0
+            ),
+        })?;
+        if Money::from_usd(dph) > approval.max_usd_per_hour() {
+            return Err(Error::Invalid {
+                what: "vast instance".to_owned(),
+                why: format!(
+                    "instance {} bills {}/hr but the approval covers only {}/hr",
+                    spec.instance_id.0,
+                    Money::from_usd(dph),
+                    approval.max_usd_per_hour()
+                ),
+            });
         }
 
         let phase = watch_boot_every(
@@ -2382,7 +2462,37 @@ pub(crate) mod tests {
             .calls()
             .contains(&FixtureCall::SetTargetState(InstanceId(7), true)));
         let rows = ledger.rows().expect("rows");
+        assert_eq!(
+            rows.first().map(|r| r.state),
+            Some(LedgerState::WakeRequested),
+            "the intent is on disk before the PUT"
+        );
         assert_eq!(rows.last().map(|r| r.state), Some(LedgerState::Running));
+    }
+
+    #[tokio::test]
+    async fn a_wake_without_a_published_rate_is_refused() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ledger = ledger(dir.path());
+        let api = FixtureVast::new()
+            .with_instances_json(r#"{"instances": [{"id": 7, "actual_status": "stopped"}]}"#)
+            .expect("fleet");
+        let tx = channel();
+
+        let err = wake(&api, &ledger, InstanceId(7), approval(4.00), &tx, 30, 1)
+            .await
+            .expect_err("unknown rate");
+        assert!(err.to_string().contains("dph_total"), "{err}");
+        assert!(
+            !api.calls()
+                .iter()
+                .any(|c| matches!(c, FixtureCall::SetTargetState(..))),
+            "nothing was started"
+        );
+        assert!(
+            ledger.rows().expect("rows").is_empty(),
+            "no WakeRequested without a known rate"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2403,9 +2513,61 @@ pub(crate) mod tests {
             vec![true, false],
             "started, then re-parked"
         );
+        let rows = ledger.rows().expect("rows");
+        assert_eq!(
+            rows.last().map(|r| r.state),
+            Some(LedgerState::WakeRequested),
+            "the intent is on disk even when the wake fails"
+        );
         assert!(
-            ledger.rows().expect("rows").is_empty(),
+            !rows.iter().any(|r| r.state == LedgerState::Running),
             "no Running row for a wake that never ran"
         );
+    }
+
+    #[test]
+    fn a_studio_scale_disk_is_priced_into_the_all_in_rate() {
+        // The live leak: GPU ~$0.305/hr, storage ~$0.65/GB/month. 250 GB fits a $1.20
+        // approval; 2000 GB does not (audit F002, instance 47113540).
+        let mut o = offer();
+        o.storage_cost = Some(0.65);
+        let cheap = all_in_hourly(&o, 250).expect("priced");
+        let fat = all_in_hourly(&o, 2000).expect("priced");
+        assert!(cheap < 1.20, "250 GB must fit $1.20: {cheap}");
+        assert!(fat > 1.20, "2000 GB must exceed $1.20: {fat}");
+    }
+
+    #[test]
+    fn a_large_disk_without_a_storage_price_is_refused() {
+        let o = offer();
+        let err = all_in_hourly(&o, 2000).expect_err("must not guess $0");
+        assert!(err.to_string().contains("storage_cost"), "{err}");
+        assert!((all_in_hourly(&o, 80).expect("small disk") - 0.305).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_2000_gb_disk_is_refused_against_a_1_20_approval() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ledger = ledger(dir.path());
+        let api = FixtureVast::recorded();
+        let tx = channel();
+        let mut o = offer();
+        o.id = RECORDED_OFFER;
+        o.storage_cost = Some(0.65);
+        let mut req = request();
+        req.max_usd_per_hour = 1.20;
+        req.launch.disk_gb = 2000;
+
+        let err = rent_with_offer(&api, &ledger, &req, &o, approval(1.20), &tx)
+            .await
+            .expect_err("2000 GB all-in exceeds $1.20");
+        assert!(err.to_string().contains("all-in"), "{err}");
+        assert!(api.created().is_empty(), "the create call must not run");
+
+        req.launch.disk_gb = 250;
+        rent_with_offer(&api, &ledger, &req, &o, approval(1.20), &tx)
+            .await
+            .expect("250 GB all-in fits $1.20");
+        assert_eq!(api.created().len(), 1);
     }
 }
