@@ -52,6 +52,7 @@ const S = {
   seq: {}, // monotonic guards for debounced searches
   launch: null, // the Launch drawer's whole draft, built by resetLaunch()
   edit: null, // what the editor drawer is showing
+  studio: null, // last GET /v1/studio
   loaded: {}, // panel -> true once its lazy data has been fetched
   dirty: false,
 };
@@ -61,6 +62,7 @@ const PANELS = [
   "routes",
   "backends",
   "fleet",
+  "studio",
   "catalog",
   "providers",
   "requests",
@@ -397,6 +399,7 @@ function featureOf(path) {
   if (!m) return "core";
   const head = m[1];
   if (head === "vast" || head === "tunnels" || head === "approvals") return "vast";
+  if (head === "studio" || head === "services") return "studio";
   if (head === "hf") return "hf";
   if (head === "providers") return "providers";
   if (head === "checks" || head === "diagnose" || head === "smoke") return "checks";
@@ -640,6 +643,12 @@ function applyEvent(ev) {
       if (ev.level === "critical" || ev.level === "serious") toast(ev.message, "bad");
       break;
     }
+    case "studio_changed":
+    case "service_changed":
+    case "service_removed":
+      S.loaded.studio = false;
+      if (S.panel === "studio") loadPanel("studio", true);
+      break;
     default:
       break; // an unknown event from a newer daemon is not an error
   }
@@ -999,6 +1008,7 @@ function renderPanel() {
     routes: renderRoutes,
     backends: renderBackends,
     fleet: renderFleet,
+    studio: renderStudio,
     catalog: renderCatalog,
     providers: renderProviders,
     requests: renderRequests,
@@ -1045,6 +1055,9 @@ async function loadPanel(panel, force) {
   } else if (panel === "doctor") {
     const r = await api("/v1/checks");
     if (r.ok && Array.isArray(r.data)) S.checks = r.data;
+  } else if (panel === "studio") {
+    const r = await api("/v1/studio");
+    if (r.ok) S.studio = r.data;
   } else if (panel === "catalog") {
     await loadLocalModels(false);
   }
@@ -1602,6 +1615,146 @@ function renderFleet(root) {
     for (const j of jobs) add(grid, jobCard(j));
     kids.push(grid);
   }
+  root.replaceChildren(...kids);
+}
+
+/** The typed-confirmation plan for `studio up` (wake / converge / rent). */
+function studioUpPlan() {
+  const st = S.studio;
+  const path = (st && st.next_up_path) || "rent";
+  const dph = st && st.dph_total != null ? st.dph_total : null;
+  const credit = S.snap && S.snap.totals && S.snap.totals.vast_credit != null ? S.snap.totals.vast_credit : null;
+  const ceiling = dph != null ? dph : 1.5;
+  const word = path === "wake" ? "wake" : path === "converge" ? "converge" : "rent";
+  return {
+    title: path === "wake" ? "Wake studio" : path === "converge" ? "Converge studio" : "Rent studio",
+    danger: path !== "converge",
+    word: word,
+    lines: [
+      ["path", path],
+      ["summary", st && st.summary ? st.summary : "no studio recorded — up will rent"],
+      ["rate", dph === null ? "decided after search — ceiling " + usd(ceiling, 2) + "/hr" : usd(dph, 3) + "/hr"],
+      ["credit now", credit !== null ? usd(credit) : "unknown"],
+      ["burn-down", dph && credit ? (credit / dph).toFixed(1) + " h at this rate" : "unknown"],
+    ],
+    confirmLabel: path === "wake" ? "Wake and resume billing" : path === "converge" ? "Converge tunnels" : "Rent studio",
+    run: () =>
+      act(
+        "/v1/studio/up?source=web_ui",
+        { method: "POST", body: { confirm: true, max_usd_per_hour: ceiling } },
+        "studio up started",
+      ),
+  };
+}
+
+/** Liveness badge for one ServiceStatus. */
+function serviceLive(st) {
+  const state = (st && st.liveness && st.liveness.state) || "unknown";
+  const tone = { ready: "good", starting: "warn", exceeds_reservation: "critical", down: "critical" }[state] || null;
+  return badge(state, state === "ready" ? "●" : "○", tone);
+}
+
+/** The Studio panel: one rented box, its lanes, its tunnels, up/down. */
+function renderStudio(root) {
+  const kids = [];
+  kids.push(
+    panelHead(
+      "Studio",
+      "one rented box, several services — up wakes or rents, down parks and never destroys",
+      btn("Refresh", "⟳", "btn-sm", () => {
+        S.loaded.studio = false;
+        loadPanel("studio", true);
+      }),
+      btn("Up…", "▶", "btn-primary", () => confirmMoney(studioUpPlan())),
+      btn("Down (park)", "⏸", "btn-sm", () =>
+        act("/v1/studio/down", { method: "POST", body: {} }, "studio parked — disk held"),
+      ),
+    ),
+  );
+
+  if (S.gone.studio) kids.push(unavailableNote("studio", "the studio control-plane surface"));
+
+  const st = S.studio;
+  if (!st) {
+    kids.push(el("div", "empty", "Studio status has not loaded yet."));
+    root.replaceChildren(...kids);
+    return;
+  }
+
+  const tiles = el("div", "tiles");
+  add(tiles, tile("next up", st.next_up_path || "—", "wake · converge · rent"));
+  add(tiles, tile("rate", st.dph_total != null ? usd(st.dph_total, 3) + "/hr" : "—", "live dph when the fleet cache has it"));
+  add(
+    tiles,
+    tile(
+      "phase",
+      st.instance_phase || "—",
+      st.studio && st.studio.instance_id ? "instance " + st.studio.instance_id : "no studio recorded",
+    ),
+  );
+  add(tiles, tile("services", String((st.services || []).length), "ServiceRecords on disk"));
+  kids.push(tiles);
+  kids.push(el("p", "hint", st.summary || ""));
+
+  const services = st.services || [];
+  const statusBy = {};
+  for (const ss of st.service_status || []) {
+    if (ss.record && ss.record.id) statusBy[ss.record.id] = ss;
+  }
+  if (!services.length) {
+    kids.push(el("div", "empty", "No ServiceRecords. `studio up` writes them after rent or wake."));
+  } else {
+    const grid = el("div", "grid");
+    for (const svc of services) {
+      const probed = statusBy[svc.id];
+      const c = el("div", "card");
+      const head = el("div", "card-head");
+      add(head, el("span", "card-title", svc.name || svc.id));
+      add(head, probed ? serviceLive(probed) : badge("unknown", "○", null));
+      add(c, head);
+      add(
+        c,
+        kv([
+          ["runtime", svc.runtime],
+          ["local", "127.0.0.1:" + svc.local_port],
+          ["remote", String(svc.remote_port)],
+          ["reserved", svc.reserved_mb != null ? svc.reserved_mb + " MiB" : null],
+          ["desired", svc.desired],
+          ["devices", (svc.devices || []).join(", ") || null],
+          [
+            "observed VRAM",
+            probed && probed.observed_vram_mb != null ? probed.observed_vram_mb + " MiB" : null,
+          ],
+        ]),
+      );
+      add(grid, c);
+    }
+    kids.push(grid);
+  }
+
+  const tunnels = st.tunnels || [];
+  if (tunnels.length) {
+    kids.push(el("h3", null, "SSH tunnels"));
+    const grid = el("div", "grid");
+    for (const tn of tunnels) {
+      const c = el("div", "card");
+      const head = el("div", "card-head");
+      add(head, el("span", "card-title", "127.0.0.1:" + tn.spec.local_port));
+      add(head, badge(tn.up ? "up" : "down", tn.up ? "●" : "✕", tn.up ? "good" : "critical"));
+      add(c, head);
+      add(
+        c,
+        kv([
+          ["remote", tn.spec.remote_port],
+          ["restarts", tn.restarts],
+          ["last error", tn.last_error || null],
+        ]),
+      );
+      add(grid, c);
+    }
+    kids.push(grid);
+  }
+
   root.replaceChildren(...kids);
 }
 

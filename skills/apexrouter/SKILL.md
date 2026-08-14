@@ -33,7 +33,7 @@ Get the live values instead of trusting this file: `apexrouter url`, `apexrouter
 
 ## Pick your surface (in order of preference)
 
-1. **MCP tools** (if `mcp__apexrouter__*` / `apexrouter_*` are loaded). 24 tools, all prefixed
+1. **MCP tools** (if `mcp__apexrouter__*` / `apexrouter_*` are loaded). 31 tools, all prefixed
    `apexrouter_`. Start with `apexrouter_status` — it returns the base URL, the `model` string,
    every alias and where it points, backend health, the rig, in-flight, 24 h spend and vast
    credit. Read-only tools answer **with the daemon down** (`served_by: "offline"`).
@@ -53,6 +53,8 @@ Get the live values instead of trusting this file: `apexrouter url`, `apexrouter
    | what is on the vast market | `apexrouter_vast_offers` *(free, read-only)* |
    | **rent a box** | `apexrouter_vast_rent {offer_id\|profile, launch, confirm, max_usd_per_hour}` **— spends money** |
    | **destroy a box** | `apexrouter_vast_destroy {id, confirm}` |
+   | studio status / up / down | `apexrouter_studio_status` · `apexrouter_studio_up {confirm, max_usd_per_hour}` **— spends** · `apexrouter_studio_down` (park only) |
+   | park / wake / tunnel / forget | `apexrouter_vast_park {id, confirm}` · `apexrouter_vast_wake {id, confirm, max_usd_per_hour}` **— spends** · `apexrouter_vast_tunnel {id, action}` · `apexrouter_vast_forget {id, confirm}` |
    | tokens, cost, tok/s | `apexrouter_usage {since?, by?}` |
    | which of these should I use | `apexrouter_compare {aliases[], prompt, max_tokens?}` |
    | something is wrong | `apexrouter_diagnose {only?}` |

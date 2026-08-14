@@ -124,7 +124,7 @@ async fn index_handler(headers: HeaderMap) -> Response {
 /// `GET /{*path}`.
 async fn asset_handler(UrlPath(path): UrlPath<String>, headers: HeaderMap) -> Response {
     if is_reserved(&path) {
-        return not_found();
+        return crate::control_not_found();
     }
     let wanted = if path.is_empty() || path.ends_with('/') {
         format!("{path}{INDEX}")
@@ -376,8 +376,13 @@ mod tests {
         let _g = ui_dir_lock().lock().expect("lock");
         set_ui_dir(None);
         for path in ["/v1", "/v1/snapshot", "/health", "/ws", "/metrics"] {
-            let (status, _, _) = get_path(path);
+            let (status, _, body) = get_path(path);
             assert_eq!(status, StatusCode::NOT_FOUND, "{path} must not be served");
+            if path.starts_with("/v1") {
+                let env: apexrouter_protocol::ErrorEnvelope =
+                    serde_json::from_slice(&body).expect("ErrorEnvelope");
+                assert_eq!(env.error.kind, "not_found", "{path}");
+            }
         }
     }
 

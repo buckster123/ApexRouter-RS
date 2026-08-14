@@ -295,6 +295,14 @@ Phases 1–2 and 3–7 are independent tracks; T1 needs nothing from ApexRouter 
 
 ## 7. Amendments log
 
+- **2026-08-14** — **Surfaces catch up (audit F017 / F011 / F015).** MCP tools
+  `apexrouter_studio_{status,up,down}` plus `vast_{park,wake,tunnel,forget}` with the same
+  confirm gates as REST. Web UI **Studio** panel (`#studio`) handles `StudioChanged`.
+  `GET /v1/services` is mounted. Honesty the 2026-08-07 Phase 7 note over-claimed: readiness
+  is a 180 s **no-progress** barrier (not `health_deadline_ms`); `Healthy` is not 100% until
+  the barrier completes; an empty `[docker] studio_digest` is 409 before SpendApproval and
+  blocks a real `studio up` until the image is pinned. Phase 8 acceptance on ★140330 still
+  open.
 - **2026-08-07** — **Phase 7 shipped.** The one verb: `GET/POST /v1/studio`, `/up`, `/down`
   merged in `v1_routes()`; CLI `apexrouter studio up|down|status`. Resolution wake →
   converge → rent under SpendApproval; down = park only; multi-tunnel + ServiceRecords +

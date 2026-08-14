@@ -3,6 +3,7 @@
 //! The one studio verb surface (STUDIO.md S1 / S9):
 //!
 //! * `GET  /v1/studio`       — status (facts + computed liveness)
+//! * `GET  /v1/services`     — every ServiceRecord plus last probe (audit F033)
 //! * `POST /v1/studio/up`    — wake → converge → rent (one resolution order)
 //! * `POST /v1/studio/down`  — park only (never destroy)
 //!
@@ -29,8 +30,8 @@ use apexrouter_protocol::{
     Alias, BackendId, BootPhase, ContainerLaunch, ContainerRuntime, DesiredState, EndpointRecord,
     EndpointSpec, Event, ImageType, InstanceId, JobId, JobRecord, Money, NglPlan, RecipeId,
     RecipeKind, RentRequest, SearchProfile, ServiceId, ServiceLiveness, ServiceRecord,
-    ServiceRouting, ServiceRuntime, StudioLaunch, StudioRecord, StudioStatus, StudioUpPath,
-    StudioUpRequest, VastSpec,
+    ServiceRouting, ServiceRuntime, ServiceStatus, StudioLaunch, StudioRecord, StudioStatus,
+    StudioUpPath, StudioUpRequest, VastSpec,
 };
 use apexrouter_providers::vast::{
     search_unified, watch_boot_on_expire, QueryOverrides, VastApi, WatchdogExpire,
@@ -53,6 +54,7 @@ const DEFAULT_RECIPE: &str = "studio-96gb";
 /// The `/v1/studio*` routes. Merged once by `crate::v1_routes` (S-01).
 pub fn router() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
+        .route("/v1/services", get(list_services))
         .route("/v1/studio", get(status))
         .route("/v1/studio/up", post(up))
         .route("/v1/studio/down", post(down))
@@ -65,6 +67,32 @@ pub fn router() -> axum::Router<Arc<AppState>> {
 /// `GET /v1/studio` — the whole studio as facts + computed liveness.
 pub async fn status(State(s): State<Arc<AppState>>) -> ApiResult<StudioStatus> {
     Ok(Json(build_status(&s).await?))
+}
+
+/// `GET /v1/services` — every ServiceRecord plus the last probe, including unprobed rows.
+///
+/// Mounted on this router so S-01's `v1_routes()` does not change. Unprobed records
+/// surface as `ServiceLiveness::Unknown` rather than disappearing from the list.
+pub async fn list_services(State(s): State<Arc<AppState>>) -> ApiResult<Vec<ServiceStatus>> {
+    let records = s.store.load_services().map_err(ApiError::from)?;
+    let cached = s.service_status.all();
+    let mut by_id: HashMap<_, _> = cached
+        .into_iter()
+        .map(|st| (st.record.id.clone(), st))
+        .collect();
+    let mut out = Vec::with_capacity(records.len());
+    for record in records {
+        match by_id.remove(&record.id) {
+            Some(st) => out.push(st),
+            None => out.push(ServiceStatus {
+                record,
+                liveness: ServiceLiveness::Unknown,
+                observed_vram_mb: None,
+                last_probe_unix: 0,
+            }),
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn build_status(s: &Arc<AppState>) -> Result<StudioStatus, ApiError> {
@@ -1260,6 +1288,30 @@ mod tests {
             "{:?}",
             kept.routes
         );
+    }
+
+    #[tokio::test]
+    async fn get_v1_services_answers_an_empty_list() {
+        use crate::api::testkit::{app, test_config};
+        let state = app(test_config());
+        let app = axum::Router::new()
+            .merge(super::router())
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let res = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/services"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), 200, "GET /v1/services must be mounted");
+        let body: Vec<apexrouter_protocol::ServiceStatus> = res.json().await.expect("json");
+        assert!(body.is_empty(), "{body:?}");
     }
 
     #[tokio::test]

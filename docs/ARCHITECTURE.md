@@ -65,7 +65,7 @@ Two listeners in one process, because a single listener cannot satisfy both cont
 | Listener | Default bind | Contents | Auth posture |
 |---|---|---|---|
 | **Proxy / data plane** | `127.0.0.1:8888` | `/v1/*`, the catch-all fallback, and the three byte-compatible legacy routes `/health`, `/providers`, `POST /switch` | open on loopback (`OPENAI_API_KEY=not-needed` keeps working); optional bearer; `POST /switch` is treated as a mutation and gets the mutation gate (§9.3) |
-| **Control plane** | `127.0.0.1:2739` (`APEX` on a keypad) | `/v1/*` control REST, `/ws`, the embedded web UI, and **`GET /metrics`** (Prometheus text, §4.5 — public like `/health`) | one configured bearer, loopback bypass keyed on `ConnectInfo` peer IP, mandatory `Origin`/`Sec-Fetch-Site` + `Host` validation on every mutation (§9.4); proxy `POST /switch` uses the same mutation gate (§9.3) |
+| **Control plane** | `127.0.0.1:2739` (`APEX` on a keypad) | `/v1/*` control REST, `/ws`, the embedded web UI, and **`GET /metrics`** (Prometheus text, §4.5 — Host-gated, bearer-free) | one configured bearer, loopback bypass keyed on `ConnectInfo` peer IP, mandatory `Origin`/`Sec-Fetch-Site` + `Host` validation on every mutation (§9.4); proxy `POST /switch` uses the same mutation gate (§9.3) |
 
 Why not one socket: the proxy is a catch-all by contract (`05` §2 — everything that is not one of
 five (path, method) pairs is proxied, including `POST /health`). A catch-all `any()` route and the
@@ -1199,12 +1199,14 @@ on failover retries after the first attempt), so a struggling backend cannot be 
 storm. The breaker requires `min_volume` (5) observations before it can open, so a single 200 ms
 blip on a 1 rps rig does not create a 30 s outage.
 
-**As built (2026-08-07), `/metrics` is mounted** on the control listener as a public
-`GET /metrics` (sibling of `/health`, not behind the auth layer). R-07's
+**As built (2026-08-14), `/metrics` is mounted** on the control listener. It sits **behind**
+`require_auth` so Rule 1 (`Host`) runs, but GET/HEAD remain **bearer-free** (CHARTER D3 /
+audit F018): a local scraper does not need a token; a DNS-rebinding `Host` is 403. R-07's
 `Telemetry::prometheus` renders the exposition; `AppState` holds an `Arc<Telemetry>` fed from
 `RequestFinished` at startup (same attach rule as the live-request log). `openapi_routes.rs`
 `PENDING` is empty. Rig VRAM series are optional (`rig: None` on the scrape path) so a scrape
-never walks the filesystem.
+never walks the filesystem. Two D9 counters are appended:
+`apexrouter_legacy_providers_total`, `apexrouter_legacy_switch_total`.
 
 `GET /metrics` on the control listener (Prometheus text): `apexrouter_requests_total{alias,backend,
 status}`, `apexrouter_ttft_seconds`, `apexrouter_tokens_total{kind}`,
@@ -1663,10 +1665,10 @@ All under `/v1/` (house convention; the proxy's `/v1` lives on a different socke
 collision). Every response body is a protocol type. Every mutation is `Origin`/`Host`-gated.
 
 ```
-GET    /health                                 {ok, product, version, uptime}  (public)
+GET    /health                                 {ok, product, version, uptime, legacy_traffic}  (public)
 GET    /v1/snapshot                                                   -> Snapshot
 GET    /ws                                     WebSocket, Event stream
-GET    /metrics                                Prometheus text     [NOT MOUNTED YET — §4.5]
+GET    /metrics                                Prometheus text (Host-gated, bearer-free; §4.5)
 POST   /v1/reload                              reparse config + routes, keep old table on failure
 POST   /v1/shutdown                            graceful (admin scope)
 
@@ -1730,10 +1732,22 @@ POST   /v1/vast/instances                      {profile|offer_id, launch, confir
                                                -> 409 without approval; else JobRecord (?no_wait)
 GET    /v1/vast/instances/{id}/log?follow=1    SSE
 POST   /v1/vast/instances/{id}/restart-download    the stall recovery
+POST   /v1/vast/instances/{id}/park            GPUs off, disk held (reduces spend; no confirm)
+POST   /v1/vast/instances/{id}/wake            ?confirm=true  resumes the hourly bill
+POST   /v1/vast/instances/{id}/forget          ?confirm=true  drop a stale ledger row
 POST   /v1/vast/instances/{id}/tunnel          DELETE …/tunnel
 GET    /v1/vast/instances/{id}/diagnose        the four SSH probes + RX sample -> Vec<CheckResult>
+GET    /v1/vast/orphans                        POST …/orphans?confirm=true
+GET    /v1/vast/favorites                      PUT/DELETE …/favorites/{machine_id}
 GET    /v1/tunnels                                                    -> Vec<TunnelStatus>
 GET    /v1/approvals    POST /v1/approvals/{id}/grant|deny
+
+--- studio -------------------------------------------------------------------
+GET    /v1/studio                                                     -> StudioStatus
+GET    /v1/services                                                   -> Vec<ServiceStatus>
+POST   /v1/studio/up                           ?source=  body = StudioUpRequest
+                                               wake → converge → rent; 409 without confirm
+POST   /v1/studio/down                         park only; never destroys
 
 --- huggingface ---------------------------------------------------------------
 GET    /v1/hf/search?q=&limit=                                        -> Vec<HfModel>
@@ -1756,12 +1770,13 @@ POST   /v1/migrate          {dry_run, skip[]}  -> MigrationPlan | MigrationRepor
                                                 that matches no row is a 400]
 ```
 
-**As built, one path above is not registered** — `/metrics`. It is on the `PENDING` list in
-`crates/apexrouter-server/tests/openapi_routes.rs`, which fails the build if a documented path is
-neither registered nor listed there **and** fails if a listed one has since been wired. That test, not this table, is the authority on what the daemon serves today.
-Everything else here is registered and is proved reachable in the composed application by
-`crates/apexrouter-server/tests/mounted_routes.rs` — the guard that exists because three separate
-API modules once shipped implemented, tested and unreachable.
+**As built (2026-08-14), every path above is registered.** `openapi_routes.rs` `PENDING` is
+empty: a documented path that is not mounted fails the build, and a listed PENDING that has
+since been wired fails too. Reachability in the *composed* application is proved by
+`crates/apexrouter-server/tests/mounted_routes.rs` — the guard that exists because three
+separate API modules once shipped implemented, tested and unreachable. `/metrics` is public
+in the D3 sense (no bearer) and Host-gated (F018). Control 404s use `ErrorEnvelope.kind`
+(F029); proxy `/switch` auth refusals stay `{"ok":false,"error":"…"}`.
 
 **`?no_wait=true`** is the house pattern: return a `JobRecord` immediately and have the spawned task
 flip the row to `Failed` on **every** error path including a `JoinError` from a panic, so nothing
@@ -1849,7 +1864,12 @@ apexrouter vast gpu-names [--json]
 apexrouter vast rent <offer-id|--auto> --profile P (--model-repo R --quant Q | --model-id M)
                      --max-hourly F --yes [--no-wait] [--dry-run]
 apexrouter vast ls [--orphans] [--json] | watch <id> | log <id> [-f] | diagnose <id>
-                   | restart-download <id> | destroy <id> [--all] --yes
+                   | restart-download <id> | park <id> --yes | wake <id> --yes
+                   | forget <id> --yes | destroy <id> [--all] --yes
+apexrouter studio status [--json] | up --yes [--max-hourly F] [--recipe ID]
+                         | down
+      # up resolves wake → converge → rent. down parks; it never destroys.
+      # empty [docker] studio_digest is 409 before SpendApproval.
 apexrouter tunnel up <instance-id> | down [<id>] | status [--json]
 apexrouter approvals ls | grant <id> | deny <id>
 
@@ -1935,9 +1955,16 @@ are long and operational: an agent should get from `apexrouter_status` to a work
 | `apexrouter_vast_offers` | `{profile?, gpu?, num_gpus?, geo?, max_price?}` | Read-only live market search. Free and safe. |
 | `apexrouter_vast_rent` | `{profile\|offer_id, launch, confirm: true, max_usd_per_hour}` | **Spends money.** Without `confirm` and `max_usd_per_hour` it returns `isError: true` **carrying the full cost preview and current credit** — a refusal that doubles as a dry run showing the bill. Subject to the daemon-side ceiling and, if configured, a human approval. |
 | `apexrouter_vast_destroy` | `{id, confirm: true}` | Tear down; verifies before forgetting; returns accrued cost. |
+| `apexrouter_studio_status` | `{}` | Studio facts, service liveness, tunnels, next up path. |
+| `apexrouter_studio_up` | `{confirm: true, max_usd_per_hour, recipe_id?, machine_id?, offer_id?}` | **Spends money** on wake/rent. Same confirm gate as rent. Empty `studio_digest` is 409 before approval. |
+| `apexrouter_studio_down` | `{}` | Park the studio. Never destroys. Unconfirmed (reduces spend). |
+| `apexrouter_vast_park` | `{id, confirm: true}` | GPUs off, disk held. MCP requires confirm even though REST does not. |
+| `apexrouter_vast_wake` | `{id, confirm: true, max_usd_per_hour}` | **Resumes the hourly bill.** Same confirm gate as rent. |
+| `apexrouter_vast_tunnel` | `{id, action: up\|down}` | Supervised `ssh -L`. Does not spend. |
+| `apexrouter_vast_forget` | `{id, confirm: true}` | Drop a stale ledger row. 503 if vast times out; 409 if the box is still live. |
 | `apexrouter_compare` | `{aliases[], prompt, max_tokens?}` | Run one prompt across N aliases in parallel; latency, tok/s, cost, first 200 chars each. |
 
-**As built:** 24 tools, exactly this list, **sorted by name** in `tools/list` (the 2026-07-28
+**As built:** 31 tools, exactly this list, **sorted by name** in `tools/list` (the 2026-07-28
 revision asks for it so a client can cache the list and an LLM can hit its prompt cache), each
 carrying a `title` alongside `name`/`description`/`inputSchema`. A test asserts the inventory
 against this table, so a tool cannot be added here in prose and missed in code. Optional
@@ -2064,7 +2091,8 @@ single failure reporter.
 | **Routes** | one row per alias: alias · target chips (reorder with ↑↓ and drag) · strategy · health roll-up · p50 TTFT · p50 tok/s · $/Mtok. A red banner when the on-disk table failed to compile, naming the parse error and stating the previous table is still serving | open the editor drawer; **Test** (20-token probe with inline TTFT/tok/s); Save is a `PUT`, hot, no restart |
 | **Backends** | uniform card grid: label, kind badge, model(s), health dot, `slots 1/4`, queue depth, p50/p95, `$/hr` or `$/Mtok`, device(s), last error, uptime. Replaces LocalRouter's Local-status + Instances + Providers menus with one card | probe · drain · disable · **Bind to alias…** · logs (follow mode, filter box) · stop · destroy |
 | **Launch** (non-modal drawer, 3 tabs, one `EndpointSpec`, summary visible **while** you edit) | *Local*: discovered models (shards grouped, real sizes, vision badge) × builds × device checkboxes; split-mode/main-gpu/tensor-split; ctx/parallel/kv sliders re-running `fit()` live with a stacked weights/KV/compute/headroom bar and the `why[]` strings as tooltips; mode preset; alias. *vLLM*: model id, TP, ctx, quantization, kv dtype. *Rent*: profile → live sortable/filterable/re-queryable offer table → HF search with authoritative sizes → fit against pooled VRAM → **cost panel: $/hr, estimated total, current credit, burn-down hours** → confirm. The drawer then becomes the live `BootPhase` view with the log stream, elapsed timer and a Destroy button — there is no separate "Watch boot" | **Start & bind** · **Save as recipe** · confirm |
-| **Fleet & cost** | rented instances with uptime, accrued cost, total hourly burn, credit remaining, burn-down; orphan-suspects flagged loudly with one-click reconcile; download-stall banner with **Restart download**; tunnel toggle; per-instance diagnose | destroy · tunnel · restart download · reconcile |
+| **Fleet & cost** | rented instances with uptime, accrued cost, total hourly burn, credit remaining, burn-down; orphan-suspects flagged loudly with one-click reconcile; download-stall banner with **Restart download**; tunnel toggle; per-instance diagnose | destroy · wake (typed confirm) · park · tunnel · restart download · reconcile |
+| **Studio** | one rented multi-service box: next-up path, live dph, ServiceRecords with probe liveness, studio tunnels. `StudioChanged` / `ServiceChanged` invalidate the panel | **Up…** (typed confirm, same money gate as rent/wake) · **Down (park)** |
 | **Catalog** | Recipes (with staleness flags: model file gone, build removed, offer unrentable) and Search profiles, both fully editable — this is "dynamic recipe building in the GUI". Local models; HF search with per-file sizes and a **Download** button with progress | new/edit/duplicate/delete/validate/run a recipe; new/edit a profile; download a quant |
 | **Providers** | configured providers with credential **source** (never the value), a masked key field, base URL, live model catalogue grouped by org with per-row **Activate** and **Save as recipe** | set key · Test (connection + completion) · activate a model |
 | **Live requests** | streaming table off the WS: time, alias → backend, model, status, TTFT, tok/s, tokens, cost, attempts, route reason. Prompts are **not** captured unless `capture_bodies` is on, and the toggle says so | click for detail; cancel |

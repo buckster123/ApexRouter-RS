@@ -65,7 +65,9 @@ use apexrouter_core::paths::Paths;
 use apexrouter_core::proc;
 use apexrouter_core::store::Store;
 use apexrouter_core::usage::UsageWriter;
-use apexrouter_protocol::{AlertLevel, BackendId, Event, PRODUCT, VERSION};
+use apexrouter_protocol::{
+    AlertLevel, BackendId, ErrorBody, ErrorEnvelope, Event, PRODUCT, VERSION,
+};
 use apexrouter_providers::local::{DownMode, LocalProvisioner, Provisioner as _};
 use apexrouter_router::TableBuilder;
 use axum::extract::{Request, State};
@@ -849,7 +851,7 @@ pub fn api_router(state: Arc<AppState>) -> axum::Router {
 
     public
         .merge(authed)
-        .fallback(control_not_found)
+        .fallback(control_not_found_async)
         .with_state(state)
         // The embedded web UI, last, because it owns "/" and "/{*path}" and refuses to
         // shadow `/v1` or `/health` itself. It is deliberately *outside* the auth layer:
@@ -911,12 +913,16 @@ fn v1_routes() -> axum::Router<Arc<AppState>> {
 /// `GET /health` on the control listener: `{ok, product, version}` plus uptime (§6.2).
 ///
 /// Public, and it never probes a backend — this is the liveness answer a supervisor polls.
+/// `legacy_traffic` is additive (CHARTER D9): `apexrouter doctor` scrapes it so the
+/// in-process check registry can see the daemon's `/providers` and `/switch` counters.
 async fn control_health(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let (providers, switch) = apexrouter_router::compat::legacy_traffic_hits();
     Json(serde_json::json!({
         "ok": true,
         "product": PRODUCT,
         "version": VERSION,
         "uptime": s.uptime_secs(),
+        "legacy_traffic": { "providers": providers, "switch": switch },
     }))
 }
 
@@ -928,7 +934,16 @@ async fn control_health(State(s): State<Arc<AppState>>) -> Json<serde_json::Valu
 /// Rig VRAM gauges are omitted here (would require a network-free scan on every scrape);
 /// backend gauges and request counters are the product signal.
 async fn control_metrics(State(s): State<Arc<AppState>>) -> Response {
-    let body = s.telemetry.prometheus(s.router.registry(), None);
+    let mut body = s.telemetry.prometheus(s.router.registry(), None);
+    let (providers, switch) = apexrouter_router::compat::legacy_traffic_hits();
+    body.push_str(&format!(
+        "\n# HELP apexrouter_legacy_providers_total GET/HEAD /providers hits this process\n\
+         # TYPE apexrouter_legacy_providers_total counter\n\
+         apexrouter_legacy_providers_total {providers}\n\
+         # HELP apexrouter_legacy_switch_total POST /switch hits this process\n\
+         # TYPE apexrouter_legacy_switch_total counter\n\
+         apexrouter_legacy_switch_total {switch}\n"
+    ));
     (
         StatusCode::OK,
         [(
@@ -940,16 +955,28 @@ async fn control_metrics(State(s): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-/// The control listener's 404. JSON, because every client of this listener parses JSON.
-async fn control_not_found() -> Response {
+/// The control listener's 404. Same [`ErrorEnvelope`] as [`api::ApiError`] (`kind`, not
+/// `type`) so a client that branches on the discriminator does not see a third shape.
+///
+/// Shared with [`assets`]: `GET /{*path}` matches `/v1/no-such` before the fallback, and
+/// a reserved-prefix miss must not become the UI's plain-text 404 (audit F029).
+pub(crate) fn control_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(serde_json::json!({
-            "error": { "type": "not_found",
-                       "message": "no such control route; see GET /v1/snapshot" }
-        })),
+        Json(ErrorEnvelope {
+            error: ErrorBody {
+                kind: "not_found".into(),
+                message: "no such control route; see GET /v1/snapshot".into(),
+                param: None,
+                code: None,
+            },
+        }),
     )
         .into_response()
+}
+
+async fn control_not_found_async() -> Response {
+    control_not_found()
 }
 
 /// The proxy-plane `Router`: R-08's catch-all, the mutation gate, tracing and the optional
@@ -1357,6 +1384,36 @@ mod tests {
             .expect("shutdown must finish inside the drain deadline")
             .expect("join")
             .expect("serve returned an error");
+    }
+
+    #[tokio::test]
+    async fn control_unknown_route_uses_error_envelope_kind() {
+        let fx = fixture();
+        let cfg = fx.config();
+        let control = cfg.control_bind();
+        let state = build_state(fx.paths.clone(), cfg, fx.lock())
+            .await
+            .expect("state");
+        let (trigger, handle) = shutdown::channel();
+        let mut task = tokio::spawn(run(state, handle));
+
+        wait_for_up(&format!("http://{control}/health"), &mut task).await;
+        let res = client()
+            .get(format!("http://{control}/v1/no-such"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body: ErrorEnvelope = res.json().await.expect("ErrorEnvelope");
+        assert_eq!(body.error.kind, "not_found");
+        assert!(
+            body.error.message.contains("no such control route"),
+            "{}",
+            body.error.message
+        );
+
+        trigger.trigger();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
     }
 
     #[tokio::test]
