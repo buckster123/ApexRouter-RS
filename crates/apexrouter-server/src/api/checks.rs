@@ -37,7 +37,7 @@
 
 use super::{ApiError, ApiResult};
 use crate::state::AppState;
-use apexrouter_core::checks::CheckCtx;
+use apexrouter_core::checks::{CheckCtx, LegacyTrafficHits, LEGACY_TRAFFIC_EXT};
 use apexrouter_core::secret::Secret;
 use apexrouter_protocol::{CheckId, CheckResult, CheckStatus, InstanceId, ProviderId};
 use apexrouter_router::{RequestClass, UnknownModelPolicy};
@@ -164,6 +164,9 @@ pub async fn check_ctx(
     if let Some(api) = super::vast::vast_api() {
         apexrouter_providers::checks::insert_vast(&mut ext, api);
     }
+    let (providers, switch) = apexrouter_router::compat::legacy_traffic_hits();
+    ext.entry(LEGACY_TRAFFIC_EXT.to_owned())
+        .or_insert_with(|| Arc::new(LegacyTrafficHits { providers, switch }));
     CheckCtx {
         paths: s.paths.clone(),
         cfg: Arc::clone(&cfg),

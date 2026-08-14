@@ -271,7 +271,8 @@ fn normalise(s: &str) -> String {
 }
 
 /// The checks that need nothing but this machine: `creds.*`, `ports.*`, `builds.*`,
-/// `devices.*`, `models.*`, `state.writable`, `legacy.migration`, `studio.image`.
+/// `devices.*`, `models.*`, `state.writable`, `legacy.migration`, `studio.image`,
+/// `legacy.traffic`.
 ///
 /// Registration order is display order: credentials, then listeners, then the rig, then
 /// state, then the legacy install.
@@ -309,7 +310,35 @@ pub fn local_checks() -> Vec<Arc<dyn Check>> {
         Arc::new(StateWritable),
         Arc::new(LegacyMigration),
         Arc::new(StudioImageDigest),
+        Arc::new(LegacyTraffic),
     ]
+}
+
+/// The `CheckCtx::ext` key holding [`LegacyTrafficHits`] when a live daemon supplied them.
+pub const LEGACY_TRAFFIC_EXT: &str = "legacy.traffic";
+
+/// Process-local hits on the two legacy proxy routes D9 removes at 1.0.
+///
+/// `/health` is not counted: ApexRouter itself polls it. Injected by the daemon's
+/// `GET /v1/diagnose` from in-process atomics, and by `apexrouter doctor` from control
+/// `GET /health` when a daemon owns the lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LegacyTrafficHits {
+    /// `GET`/`HEAD /providers` this process.
+    pub providers: u64,
+    /// `POST /switch` this process.
+    pub switch: u64,
+}
+
+impl LegacyTrafficHits {
+    /// Parse the additive `legacy_traffic` object on control `GET /health`.
+    pub fn from_health(v: &serde_json::Value) -> Option<Self> {
+        let t = v.get("legacy_traffic")?;
+        Some(Self {
+            providers: t.get("providers")?.as_u64()?,
+            switch: t.get("switch")?.as_u64()?,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -889,6 +918,70 @@ impl Check for StudioImageDigest {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// legacy.traffic
+// ---------------------------------------------------------------------------------------
+
+/// CHARTER D9: warn while `GET/HEAD /providers` or `POST /switch` are still being used.
+///
+/// Counters live in the daemon process. This check never probes the network — a missing
+/// [`LEGACY_TRAFFIC_EXT`] is `Skipped`, not a fabricated Pass, so offline `doctor` does
+/// not claim the old routes are idle.
+struct LegacyTraffic;
+
+#[async_trait]
+impl Check for LegacyTraffic {
+    fn id(&self) -> CheckId {
+        CheckId::from("legacy.traffic")
+    }
+    fn label(&self) -> &str {
+        "legacy /providers and /switch are unused"
+    }
+    fn needs(&self) -> CheckNeeds {
+        CheckNeeds::Local
+    }
+    async fn run(&self, ctx: &CheckCtx) -> CheckResult {
+        let Some(hits) = ctx
+            .ext
+            .get(LEGACY_TRAFFIC_EXT)
+            .and_then(|v| v.downcast_ref::<LegacyTrafficHits>())
+            .copied()
+        else {
+            return result(
+                &self.id(),
+                self.label(),
+                CheckStatus::Skipped,
+                "no live daemon counters in this process — start the daemon and re-run \
+                 `apexrouter doctor` (it scrapes control /health) or GET /v1/diagnose",
+                Some("the counters are per-process and reset on restart"),
+            );
+        };
+        if hits.providers == 0 && hits.switch == 0 {
+            return result(
+                &self.id(),
+                self.label(),
+                CheckStatus::Pass,
+                "no GET/HEAD /providers or POST /switch hits this process",
+                None,
+            );
+        }
+        result(
+            &self.id(),
+            self.label(),
+            CheckStatus::Warn,
+            format!(
+                "/providers hit {} time(s), /switch hit {} time(s) this process — both \
+                 routes are removed at 1.0",
+                hits.providers, hits.switch
+            ),
+            Some(
+                "move clients to GET /v1/snapshot, GET /v1/backends, PUT /v1/routes/{alias} \
+                 or POST /v1/routes/default",
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,6 +1382,7 @@ mod tests {
                 "state.writable",
                 "legacy.migration",
                 "studio.image",
+                "legacy.traffic",
             ]
         );
     }
@@ -1503,5 +1597,67 @@ mod tests {
         cfg.docker.studio_digest = "sha256:abc".into();
         let pinned = run_local("studio.image", &ctx_with(cfg)).await;
         assert_eq!(pinned.status, CheckStatus::Pass, "{}", pinned.detail);
+    }
+
+    #[tokio::test]
+    async fn legacy_traffic_skips_without_daemon_counters() {
+        let r = run_local("legacy.traffic", &ctx()).await;
+        assert_eq!(r.status, CheckStatus::Skipped, "{}", r.detail);
+        assert!(r.detail.contains("no live daemon counters"), "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn legacy_traffic_passes_when_this_process_saw_no_legacy_hits() {
+        let mut c = ctx();
+        c.ext.insert(
+            LEGACY_TRAFFIC_EXT.to_owned(),
+            Arc::new(LegacyTrafficHits {
+                providers: 0,
+                switch: 0,
+            }),
+        );
+        let r = run_local("legacy.traffic", &c).await;
+        assert_eq!(r.status, CheckStatus::Pass, "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn legacy_traffic_warns_when_legacy_routes_were_used() {
+        let mut c = ctx();
+        c.ext.insert(
+            LEGACY_TRAFFIC_EXT.to_owned(),
+            Arc::new(LegacyTrafficHits {
+                providers: 3,
+                switch: 1,
+            }),
+        );
+        let r = run_local("legacy.traffic", &c).await;
+        assert_eq!(r.status, CheckStatus::Warn, "{}", r.detail);
+        assert!(r.detail.contains("removed at 1.0"), "{}", r.detail);
+        assert!(r.detail.contains("/providers hit 3"), "{}", r.detail);
+        assert!(r.detail.contains("/switch hit 1"), "{}", r.detail);
+        assert!(
+            r.fix.as_deref().unwrap_or("").contains("/v1/snapshot"),
+            "{:?}",
+            r.fix
+        );
+    }
+
+    #[test]
+    fn legacy_traffic_hits_parse_from_control_health() {
+        let v = serde_json::json!({
+            "ok": true,
+            "legacy_traffic": { "providers": 4, "switch": 2 }
+        });
+        assert_eq!(
+            LegacyTrafficHits::from_health(&v),
+            Some(LegacyTrafficHits {
+                providers: 4,
+                switch: 2
+            })
+        );
+        assert_eq!(
+            LegacyTrafficHits::from_health(&serde_json::json!({ "ok": true })),
+            None
+        );
     }
 }

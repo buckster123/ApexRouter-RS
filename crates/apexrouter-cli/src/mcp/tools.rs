@@ -538,6 +538,121 @@ pub fn definitions() -> Vec<Value> {
             ),
         ),
         tool(
+            "apexrouter_studio_status",
+            "Studio status",
+            "The multi-service studio (LLM + Comfy lanes on one rented box): facts from \
+             studio.json, computed service liveness, tunnels, the live dph when known, and \
+             which path `apexrouter_studio_up` would take — wake, converge, or rent. Needs \
+             a running daemon. Down is park-only; this call spends nothing.",
+            nothing(),
+        ),
+        tool(
+            "apexrouter_studio_up",
+            "Bring the studio up (SPENDS MONEY)",
+            "**This tool spends real money** on the wake or rent path. Without BOTH \
+             `confirm: true` and a positive `max_usd_per_hour` it creates and wakes \
+             nothing and instead returns an error carrying the cost preview — the same \
+             gate as `apexrouter_vast_rent`. Resolution is wake a parked studio, else \
+             converge tunnels on a running box, else rent from the studio-96gb recipe. \
+             An empty `[docker] studio_digest` is a 409 before SpendApproval. Identify \
+             as MCP so the human-confirm flag can see you. Down is a different tool and \
+             never destroys.",
+            obj(
+                json!({
+                    "confirm": bool_of(
+                        "Must be exactly true to wake or rent. Absent or false returns \
+                         the cost preview and changes nothing."),
+                    "max_usd_per_hour": num_of(
+                        "Your ceiling in $/hr. Required alongside `confirm`. The daemon's \
+                         own ceiling still applies and is the lower of the two."),
+                    "recipe_id": str_of("Recipe id. Default studio-96gb."),
+                    "machine_id": int_of("Override the recipe's machine pin (a favorite)."),
+                    "offer_id": int_of("Pin a specific offer instead of searching."),
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "apexrouter_studio_down",
+            "Park the studio",
+            "Park the studio box: drop tunnels, stop the GPUs, keep the disk. Never \
+             destroys — destruction stays on `apexrouter_vast_destroy`. Unconfirmed on \
+             purpose: parking reduces the hourly bill. The answer carries the weekly disk \
+             figure so you can see what the held disk still costs. Wake with \
+             `apexrouter_studio_up`. Needs a running daemon.",
+            nothing(),
+        ),
+        tool(
+            "apexrouter_vast_park",
+            "Park a rented box",
+            "Stop the GPUs and keep the disk so a later wake is fast. Parking reduces the \
+             hourly bill but the disk still costs (~$0.12–0.19/GB/month). Requires \
+             `confirm: true` so an agent cannot park by accident and surprise the operator \
+             with a disk-only invoice they did not expect. The REST route itself has no \
+             confirm gate — this is the MCP lock. Needs a running daemon.",
+            obj(
+                json!({
+                    "id": str_of("Instance id, as `apexrouter_status` lists it."),
+                    "confirm": bool_of(
+                        "Must be exactly true. Absent or false parks nothing."),
+                }),
+                &["id"],
+            ),
+        ),
+        tool(
+            "apexrouter_vast_wake",
+            "Wake a parked box (SPENDS MONEY)",
+            "**This tool resumes the hourly bill.** Without BOTH `confirm: true` and a \
+             positive `max_usd_per_hour` it wakes nothing and instead returns an error \
+             carrying the cost preview — the same gate as `apexrouter_vast_rent`. The \
+             daemon still refuses an unknown `dph_total` and still applies its ceiling. \
+             Ask the human before sending `confirm: true`. Needs a running daemon.",
+            obj(
+                json!({
+                    "id": str_of("Instance id, as `apexrouter_status` lists it."),
+                    "confirm": bool_of(
+                        "Must be exactly true to resume billing. Absent or false returns \
+                         the cost preview and wakes nothing."),
+                    "max_usd_per_hour": num_of(
+                        "Your ceiling in $/hr. Required alongside `confirm`."),
+                }),
+                &["id"],
+            ),
+        ),
+        tool(
+            "apexrouter_vast_tunnel",
+            "Open or close an SSH tunnel",
+            "Bring up or tear down the supervised `ssh -L` tunnel to a rented instance. \
+             Default posture is tunnel-only: the box listens on 127.0.0.1 at the far end \
+             and this machine forwards a local port. `action` is `up` or `down`. Up does \
+             not spend — the box is already billing. Down does not destroy the box. Needs \
+             a running daemon, which holds the SSH key and the TunnelSupervisor.",
+            obj(
+                json!({
+                    "id": str_of("Instance id to tunnel to."),
+                    "action": str_of("`up` to open the forward, `down` to close it."),
+                }),
+                &["id", "action"],
+            ),
+        ),
+        tool(
+            "apexrouter_vast_forget",
+            "Forget a stale ledger row",
+            "Drop a local ledger row for an instance vast.ai no longer lists. Requires \
+             `confirm: true`. If vast times out the daemon returns 503 and keeps the row \
+             — a timeout is not evidence the box is gone. If the box is still on the \
+             fleet the answer is 409; destroy it first. This is how you clean a leak \
+             after a human has checked the console. Needs a running daemon.",
+            obj(
+                json!({
+                    "id": str_of("Instance id to forget."),
+                    "confirm": bool_of(
+                        "Must be exactly true. Absent or false forgets nothing."),
+                }),
+                &["id"],
+            ),
+        ),
+        tool(
             "apexrouter_compare",
             "Race one prompt across aliases",
             "Run one prompt across N aliases **in parallel** and report, per alias, latency, \
@@ -602,6 +717,13 @@ mod tests {
             "apexrouter_vast_offers",
             "apexrouter_vast_rent",
             "apexrouter_vast_destroy",
+            "apexrouter_studio_status",
+            "apexrouter_studio_up",
+            "apexrouter_studio_down",
+            "apexrouter_vast_park",
+            "apexrouter_vast_wake",
+            "apexrouter_vast_tunnel",
+            "apexrouter_vast_forget",
             "apexrouter_compare",
         ];
         let have = names();
@@ -698,5 +820,28 @@ mod tests {
             !required.iter().any(|v| v.as_str() == Some("confirm")),
             "confirm must be optional so the dry-run refusal is reachable"
         );
+
+        for name in ["apexrouter_studio_up", "apexrouter_vast_wake"] {
+            let t = definitions()
+                .into_iter()
+                .find(|t| name_of(t) == name)
+                .unwrap_or_else(|| panic!("{name} exists"));
+            let d = t
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            assert!(d.contains("confirm"), "{name}: {d}");
+            assert!(d.contains("max_usd_per_hour"), "{name}: {d}");
+            let required = t
+                .pointer("/inputSchema/required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !required.iter().any(|v| v.as_str() == Some("confirm")),
+                "{name}: confirm must be optional so the dry-run refusal is reachable"
+            );
+        }
     }
 }

@@ -258,6 +258,20 @@ pub trait McpBackend: Send + Sync {
     async fn vast_rent(&self, a: &Value) -> ToolResult;
     /// `apexrouter_vast_destroy` — only with `confirm: true`.
     async fn vast_destroy(&self, a: &Value) -> ToolResult;
+    /// `apexrouter_studio_status`.
+    async fn studio_status(&self) -> ToolResult;
+    /// `apexrouter_studio_up` — **spends money**, and only with `confirm: true`.
+    async fn studio_up(&self, a: &Value) -> ToolResult;
+    /// `apexrouter_studio_down` — park only; unconfirmed.
+    async fn studio_down(&self) -> ToolResult;
+    /// `apexrouter_vast_park` — only with `confirm: true`.
+    async fn vast_park(&self, a: &Value) -> ToolResult;
+    /// `apexrouter_vast_wake` — **resumes billing**, and only with `confirm: true`.
+    async fn vast_wake(&self, a: &Value) -> ToolResult;
+    /// `apexrouter_vast_tunnel` — `action` is `up` or `down`.
+    async fn vast_tunnel(&self, a: &Value) -> ToolResult;
+    /// `apexrouter_vast_forget` — only with `confirm: true`.
+    async fn vast_forget(&self, a: &Value) -> ToolResult;
     /// `apexrouter_compare`.
     async fn compare(&self, a: &Value) -> ToolResult;
 }
@@ -595,6 +609,78 @@ impl McpBackend for LocalBackend {
         remote::vast_destroy_confirmed(&self.need_daemon().await?, a).await
     }
 
+    async fn studio_status(&self) -> ToolResult {
+        remote::studio_status(&self.need_daemon().await?).await
+    }
+
+    async fn studio_up(&self, a: &Value) -> ToolResult {
+        if !approved(a) {
+            let account = match self.client().await {
+                Some(c) => c.get::<Value>("/v1/vast/account").await.ok(),
+                None => None,
+            };
+            return Err(spend_refusal(
+                "apexrouter_studio_up",
+                "created",
+                a,
+                Some(self.ctx.cfg.vast.max_usd_per_hour_ceiling),
+                self.ctx.cfg.vast.require_human_confirm,
+                account,
+            ));
+        }
+        remote::studio_up_confirmed(&self.need_daemon().await?, a).await
+    }
+
+    async fn studio_down(&self) -> ToolResult {
+        remote::studio_down(&self.need_daemon().await?).await
+    }
+
+    async fn vast_park(&self, a: &Value) -> ToolResult {
+        if arg_bool(a, "confirm") != Some(true) {
+            return Err(confirm_refusal(
+                "apexrouter_vast_park",
+                "parked",
+                "parked",
+                a,
+            ));
+        }
+        remote::vast_park_confirmed(&self.need_daemon().await?, a).await
+    }
+
+    async fn vast_wake(&self, a: &Value) -> ToolResult {
+        if !approved(a) {
+            let account = match self.client().await {
+                Some(c) => c.get::<Value>("/v1/vast/account").await.ok(),
+                None => None,
+            };
+            return Err(spend_refusal(
+                "apexrouter_vast_wake",
+                "woke",
+                a,
+                Some(self.ctx.cfg.vast.max_usd_per_hour_ceiling),
+                self.ctx.cfg.vast.require_human_confirm,
+                account,
+            ));
+        }
+        remote::vast_wake_confirmed(&self.need_daemon().await?, a).await
+    }
+
+    async fn vast_tunnel(&self, a: &Value) -> ToolResult {
+        remote::vast_tunnel(&self.need_daemon().await?, a).await
+    }
+
+    async fn vast_forget(&self, a: &Value) -> ToolResult {
+        if arg_bool(a, "confirm") != Some(true) {
+            return Err(confirm_refusal(
+                "apexrouter_vast_forget",
+                "forgotten",
+                "forgotten",
+                a,
+            ));
+        }
+        remote::vast_forget_confirmed(&self.need_daemon().await?, a).await
+    }
+
     async fn compare(&self, a: &Value) -> ToolResult {
         remote::compare(&self.need_daemon().await?, a).await
     }
@@ -745,6 +831,72 @@ impl McpBackend for ProxyBackend {
         remote::vast_destroy_confirmed(&self.client, a).await
     }
 
+    async fn studio_status(&self) -> ToolResult {
+        remote::studio_status(&self.client).await
+    }
+
+    async fn studio_up(&self, a: &Value) -> ToolResult {
+        if !approved(a) {
+            let account = self.client.get::<Value>("/v1/vast/account").await.ok();
+            return Err(spend_refusal(
+                "apexrouter_studio_up",
+                "created",
+                a,
+                None,
+                false,
+                account,
+            ));
+        }
+        remote::studio_up_confirmed(&self.client, a).await
+    }
+
+    async fn studio_down(&self) -> ToolResult {
+        remote::studio_down(&self.client).await
+    }
+
+    async fn vast_park(&self, a: &Value) -> ToolResult {
+        if arg_bool(a, "confirm") != Some(true) {
+            return Err(confirm_refusal(
+                "apexrouter_vast_park",
+                "parked",
+                "parked",
+                a,
+            ));
+        }
+        remote::vast_park_confirmed(&self.client, a).await
+    }
+
+    async fn vast_wake(&self, a: &Value) -> ToolResult {
+        if !approved(a) {
+            let account = self.client.get::<Value>("/v1/vast/account").await.ok();
+            return Err(spend_refusal(
+                "apexrouter_vast_wake",
+                "woke",
+                a,
+                None,
+                false,
+                account,
+            ));
+        }
+        remote::vast_wake_confirmed(&self.client, a).await
+    }
+
+    async fn vast_tunnel(&self, a: &Value) -> ToolResult {
+        remote::vast_tunnel(&self.client, a).await
+    }
+
+    async fn vast_forget(&self, a: &Value) -> ToolResult {
+        if arg_bool(a, "confirm") != Some(true) {
+            return Err(confirm_refusal(
+                "apexrouter_vast_forget",
+                "forgotten",
+                "forgotten",
+                a,
+            ));
+        }
+        remote::vast_forget_confirmed(&self.client, a).await
+    }
+
     async fn compare(&self, a: &Value) -> ToolResult {
         remote::compare(&self.client, a).await
     }
@@ -776,6 +928,25 @@ fn rent_preview(
     require_human_confirm: bool,
     account: Option<Value>,
 ) -> ToolError {
+    spend_refusal(
+        "apexrouter_vast_rent",
+        "created",
+        a,
+        ceiling,
+        require_human_confirm,
+        account,
+    )
+}
+
+/// Shared spend-gate refusal for rent, studio up, and wake.
+fn spend_refusal(
+    tool: &str,
+    verb_past: &str,
+    a: &Value,
+    ceiling: Option<f64>,
+    require_human_confirm: bool,
+    account: Option<Value>,
+) -> ToolError {
     let asked = arg_f64(a, "max_usd_per_hour").filter(|m| *m > 0.0);
     let rate = match (asked, ceiling) {
         (Some(m), Some(c)) => Some(m.min(c)),
@@ -797,10 +968,12 @@ fn rent_preview(
     };
 
     ToolError::with_data(
-        "apexrouter_vast_rent created NOTHING. Renting needs `confirm: true` AND a positive \
-         `max_usd_per_hour`, and at most one of them was present. Below is the bill you \
-         would be signing — show it to the human and get an explicit yes before resending \
-         with both fields set.",
+        format!(
+            "{tool} {verb_past} NOTHING. This spends real money and needs `confirm: true` \
+             AND a positive `max_usd_per_hour`, and at most one of them was present. Below \
+             is the bill you would be signing — show it to the human and get an explicit \
+             yes before resending with both fields set."
+        ),
         json!({
             "created": false,
             "spent_usd": 0.0,
@@ -824,8 +997,7 @@ fn rent_preview(
             "to_proceed": {
                 "confirm": true,
                 "max_usd_per_hour": rate,
-                "and": "resend every other argument (profile or offer_id, launch, \
-                        auto_tunnel, bind_alias) exactly as you sent it here",
+                "and": "resend every other argument exactly as you sent it here",
             },
         }),
     )
@@ -833,13 +1005,18 @@ fn rent_preview(
 
 /// The destroy refusal. Destroying is what stops the meter, so the message says so.
 fn destroy_refusal(a: &Value) -> ToolError {
+    confirm_refusal("apexrouter_vast_destroy", "destroyed", "destroyed", a)
+}
+
+/// A confirm-gated verb that must not run without a real JSON `true`.
+fn confirm_refusal(tool: &str, verb_past: &str, flag: &str, a: &Value) -> ToolError {
     ToolError::with_data(
-        "apexrouter_vast_destroy destroyed NOTHING: `confirm: true` is required. Destroying \
-         is irreversible and the box's disk goes with it, so confirm it with the human \
-         first — but note that an instance nobody is using is still billing, and destroying \
-         is what stops the meter.",
+        format!(
+            "{tool} {verb_past} NOTHING: `confirm: true` is required. Confirm it with the \
+             human first."
+        ),
         json!({
-            "destroyed": false,
+            flag: false,
             "id": arg_str(a, "id"),
             "to_proceed": { "id": arg_str(a, "id"), "confirm": true },
         }),
@@ -1507,6 +1684,95 @@ mod remote {
         Ok(json!({ "destroyed": true, "id": id }))
     }
 
+    pub async fn studio_status(c: &NodeClient) -> ToolResult {
+        get(c, "/v1/studio").await
+    }
+
+    /// **Reachable only after [`approved`] returned true.**
+    pub async fn studio_up_confirmed(c: &NodeClient, a: &Value) -> ToolResult {
+        let mut body = json!({
+            "confirm": true,
+            "max_usd_per_hour": arg_f64(a, "max_usd_per_hour").unwrap_or_default(),
+        });
+        if let Some(r) = arg_str(a, "recipe_id") {
+            body["recipe_id"] = Value::String(r);
+        }
+        if let Some(m) = a.get("machine_id").and_then(Value::as_u64) {
+            body["machine_id"] = json!(m);
+        }
+        if let Some(o) = a.get("offer_id").and_then(Value::as_u64) {
+            body["offer_id"] = json!(o);
+        }
+        let mut path = "/v1/studio/up?source=mcp".to_owned();
+        if let Some(a) = arg_str(a, "approval") {
+            path.push_str("&approval=");
+            path.push_str(&a);
+        }
+        post(c, &path, &body).await
+    }
+
+    pub async fn studio_down(c: &NodeClient) -> ToolResult {
+        post(c, "/v1/studio/down", &json!({})).await
+    }
+
+    pub async fn vast_park_confirmed(c: &NodeClient, a: &Value) -> ToolResult {
+        let id = need_str(a, "id")?;
+        post(
+            c,
+            &format!("/v1/vast/instances/{}/park", seg(&id)),
+            &json!({}),
+        )
+        .await
+    }
+
+    /// **Reachable only after [`approved`] returned true.**
+    pub async fn vast_wake_confirmed(c: &NodeClient, a: &Value) -> ToolResult {
+        let id = need_str(a, "id")?;
+        let mut path = format!(
+            "/v1/vast/instances/{}/wake?confirm=true&source=mcp",
+            seg(&id)
+        );
+        if let Some(a) = arg_str(a, "approval") {
+            path.push_str("&approval=");
+            path.push_str(&a);
+        }
+        post(c, &path, &json!({})).await
+    }
+
+    pub async fn vast_tunnel(c: &NodeClient, a: &Value) -> ToolResult {
+        let id = need_str(a, "id")?;
+        let action = need_str(a, "action")?.to_ascii_lowercase();
+        match action.as_str() {
+            "up" => {
+                post(
+                    c,
+                    &format!("/v1/vast/instances/{}/tunnel", seg(&id)),
+                    &json!({}),
+                )
+                .await
+            }
+            "down" => {
+                c.delete(&format!("/v1/vast/instances/{}/tunnel", seg(&id)))
+                    .await
+                    .map_err(client_err)?;
+                Ok(json!({ "down": true, "id": id }))
+            }
+            other => Err(ToolError::msg(format!(
+                "`action` must be \"up\" or \"down\", not `{other}`"
+            ))),
+        }
+    }
+
+    pub async fn vast_forget_confirmed(c: &NodeClient, a: &Value) -> ToolResult {
+        let id = need_str(a, "id")?;
+        post(
+            c,
+            &format!("/v1/vast/instances/{}/forget?confirm=true", seg(&id)),
+            &json!({}),
+        )
+        .await
+    }
+
     pub async fn compare(c: &NodeClient, a: &Value) -> ToolResult {
         let aliases = arg_strs(a, "aliases");
         if aliases.len() < 2 {
@@ -1659,6 +1925,27 @@ pub(crate) mod testing {
         }
         async fn vast_destroy(&self, _: &Value) -> ToolResult {
             Ok(json!("vast_destroy"))
+        }
+        async fn studio_status(&self) -> ToolResult {
+            Ok(json!("studio_status"))
+        }
+        async fn studio_up(&self, _: &Value) -> ToolResult {
+            Ok(json!("studio_up"))
+        }
+        async fn studio_down(&self) -> ToolResult {
+            Ok(json!("studio_down"))
+        }
+        async fn vast_park(&self, _: &Value) -> ToolResult {
+            Ok(json!("vast_park"))
+        }
+        async fn vast_wake(&self, _: &Value) -> ToolResult {
+            Ok(json!("vast_wake"))
+        }
+        async fn vast_tunnel(&self, _: &Value) -> ToolResult {
+            Ok(json!("vast_tunnel"))
+        }
+        async fn vast_forget(&self, _: &Value) -> ToolResult {
+            Ok(json!("vast_forget"))
         }
         async fn compare(&self, _: &Value) -> ToolResult {
             Ok(json!("compare"))

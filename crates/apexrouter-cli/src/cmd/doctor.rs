@@ -42,7 +42,8 @@ use crate::cli::DoctorArgs;
 use crate::cmd::Ctx;
 use crate::daemon::{self, Need};
 use crate::render;
-use apexrouter_core::checks::{CheckCtx, Registry};
+use apexrouter_client::NodeClient;
+use apexrouter_core::checks::{CheckCtx, LegacyTrafficHits, Registry, LEGACY_TRAFFIC_EXT};
 use apexrouter_protocol::{CheckResult, CheckStatus};
 use std::sync::Arc;
 
@@ -86,6 +87,33 @@ pub async fn diagnose(ctx: &Ctx, only: Option<&str>) -> Vec<CheckResult> {
     }
 
     let cfg = Arc::new(ctx.cfg.clone());
+    let owner = daemon::owner_record(&ctx.paths, std::time::Duration::ZERO)
+        .ok()
+        .flatten();
+    // A daemon that is up is the honest `proxy_url`; one that is not is `None`, and a
+    // check that needs a daemon then reports `Skipped` rather than a fabricated `Fail`.
+    //
+    // Read from the **owner record**, not `url::proxy_base`: that helper falls back to
+    // the configured bind address when no daemon owns the lock, so it is never `None` —
+    // which turned `CheckNeeds::Daemon` into a decoration and made `proxy.roundtrip`
+    // report `fail: unreachable` on every machine that simply was not serving yet. The
+    // owner record is `Some` only while a live daemon holds the lock.
+    let proxy_url = owner
+        .as_ref()
+        .map(|rec| rec.proxy_url.trim_end_matches('/').to_owned());
+    // The vast client, when a credential resolves. Without this the two fleet checks
+    // can never run; with it they run read-only calls and nothing else.
+    let mut ext = apexrouter_providers::checks::provider_ext(&cfg, &ctx.paths);
+    // D9 `legacy.traffic`: the counters live in the daemon. Scrape control /health
+    // (loopback, read-only) so in-process `doctor` sees the same numbers as diagnose.
+    if let Some(rec) = &owner {
+        let client = NodeClient::new(rec.control_url.trim_end_matches('/'), None);
+        if let Ok(v) = client.get::<serde_json::Value>("/health").await {
+            if let Some(hits) = LegacyTrafficHits::from_health(&v) {
+                ext.insert(LEGACY_TRAFFIC_EXT.to_owned(), Arc::new(hits));
+            }
+        }
+    }
     let check_ctx = CheckCtx {
         paths: ctx.paths.clone(),
         cfg: Arc::clone(&cfg),
@@ -93,22 +121,9 @@ pub async fn diagnose(ctx: &Ctx, only: Option<&str>) -> Vec<CheckResult> {
         // this crate for one value the check registry immediately takes ownership of.
         http: Default::default(),
         rig: rig_for(ctx, only).await,
-        // A daemon that is up is the honest `proxy_url`; one that is not is `None`, and a
-        // check that needs a daemon then reports `Skipped` rather than a fabricated `Fail`.
-        //
-        // Read from the **owner record**, not `url::proxy_base`: that helper falls back to
-        // the configured bind address when no daemon owns the lock, so it is never `None` —
-        // which turned `CheckNeeds::Daemon` into a decoration and made `proxy.roundtrip`
-        // report `fail: unreachable` on every machine that simply was not serving yet. The
-        // owner record is `Some` only while a live daemon holds the lock.
-        proxy_url: daemon::owner_record(&ctx.paths, std::time::Duration::ZERO)
-            .ok()
-            .flatten()
-            .map(|rec| rec.proxy_url.trim_end_matches('/').to_owned()),
+        proxy_url,
         instance: None,
-        // The vast client, when a credential resolves. Without this the two fleet checks
-        // can never run; with it they run read-only calls and nothing else.
-        ext: apexrouter_providers::checks::provider_ext(&cfg, &ctx.paths),
+        ext,
     };
 
     // The registry documents a dropped receiver as normal: `doctor` renders the returned

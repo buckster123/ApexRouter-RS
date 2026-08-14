@@ -92,7 +92,8 @@ i.e. the Anthropic shape carrying the same code string. A park that *is* served 
 all: it is reported by `X-ApexRouter-Warm` (§4) on an ordinary `200`.
 
 **Control listener** errors are an `ErrorEnvelope`, so clients branch on `error.kind` rather than on
-prose:
+prose. Unknown paths (`GET /v1/no-such`) use the same envelope — `kind: "not_found"`, never
+`type`. Proxy `POST /switch` auth refusals stay `{"ok":false,"error":"…"}` (the legacy body).
 
 ```jsonc
 {
@@ -630,7 +631,13 @@ All under `/v1/`. Every response body is a protocol type; every mutation is `Ori
 #### `GET /health` — public, no token
 
 ```jsonc
-{ "ok": true, "product": "apexrouter", "version": "0.1.0", "uptime": 1843.21 }
+{
+  "ok": true,
+  "product": "apexrouter",
+  "version": "0.1.0",
+  "uptime": 1843.21,
+  "legacy_traffic": { "providers": 0, "switch": 0 }  // D9; /health itself is not counted
+}
 ```
 
 #### `GET /v1/snapshot` → `Snapshot`
@@ -728,6 +735,9 @@ Subscribe to the broadcast **before** sending the snapshot; re-send a full snaps
 
 #### `GET /metrics` — Prometheus text
 
+Host-gated and **bearer-free** (CHARTER D3 / audit F018). A local scrape needs no token; a
+rebinding `Host` is 403. `/health` is the only path entirely outside `require_auth`.
+
 ```
 apexrouter_requests_total{alias,backend,status}
 apexrouter_ttft_seconds
@@ -738,6 +748,8 @@ apexrouter_inflight{backend}
 apexrouter_queue_depth
 apexrouter_cost_usd_total{provider}
 apexrouter_vram_free_mb{device}
+apexrouter_legacy_providers_total   # D9; GET/HEAD /providers this process
+apexrouter_legacy_switch_total      # D9; POST /switch this process
 ```
 
 ### 5.2 Rig, discovery, fit
@@ -1409,6 +1421,13 @@ The **live** vocabulary for the dropdown, read from the market rather than hardc
 
 `DELETE` requires `?confirm=true`; destroying is irreversible.
 
+#### `POST /v1/vast/instances/{id}/park` · `POST …/wake?confirm=true` · `POST …/forget?confirm=true`
+
+Park stops the GPUs and keeps the disk (reduces spend; no confirm on REST). Wake **resumes the
+hourly bill** and is gated like rent (`?confirm=true`, live `dph_total` through `SpendApproval`;
+unknown rate is refused). Forget drops a stale ledger row only when vast lists the box as gone;
+a vast timeout is **503** and keeps the row.
+
 ```jsonc
 [
   {
@@ -1554,6 +1573,33 @@ The four SSH probes plus an RX sample.
 
 Only populated when `[providers.vast] require_human_confirm = true`, which makes an MCP-initiated
 rental need a human.
+
+### 5.8a Studio
+
+One rented box, several services (LLM + Comfy lanes). ComfyUI is a `ServiceRecord`, never a
+`Backend`. Down parks; it never destroys.
+
+#### `GET /v1/studio` → `StudioStatus`
+
+Facts from `$STATE/studio.json` + services + tunnels, computed liveness, `next_up_path`
+(`wake` | `converge` | `rent`).
+
+#### `GET /v1/services` → `Vec<ServiceStatus>`
+
+Every on-disk `ServiceRecord` plus the last probe. Unprobed rows are `unknown`.
+
+#### `POST /v1/studio/up?source=` — body `StudioUpRequest` → `409` | `JobRecord`
+
+Resolution: wake a parked studio, else converge tunnels on a running box, else rent. Rent and
+wake require `confirm: true` and `max_usd_per_hour`. An empty `[docker] studio_digest` is **409
+before SpendApproval**. `?source=` defaults to `api` (not `cli`). After register, a 180 s
+**no-progress** readiness barrier; failure bails the job and does not destroy. `100%` is claimed
+only after the barrier.
+
+#### `POST /v1/studio/down` — park only
+
+Drops tunnels, parks the instance, unbinds `studio-*` aliases. Destruction stays on
+`DELETE /v1/vast/instances/{id}?confirm=true`.
 
 ### 5.9 Hugging Face
 

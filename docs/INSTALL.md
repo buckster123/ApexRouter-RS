@@ -730,7 +730,7 @@ apexrouter switch together
 |---|---|
 | **OpenAI SDK** (any language) | `base_url = "http://127.0.0.1:8888/v1"`, any non-empty api key |
 | **Claude Code** | `ANTHROPIC_BASE_URL=http://127.0.0.1:8888` — the Anthropic ingress translates both ways |
-| **MCP** | `claude mcp add apexrouter -- ~/.local/bin/apexrouter mcp` — 24 tools, works with the daemon down |
+| **MCP** | `claude mcp add apexrouter -- ~/.local/bin/apexrouter mcp` — 31 tools, works with the daemon down |
 | **Agent Skills** | `cp -r skills/apexrouter ~/.claude/skills/` |
 | **Web UI** | `http://127.0.0.1:2739` |
 | **A thin edge box** | `apexrouter mcp --proxy http://fat-node:2739`, so only one machine holds credentials |
@@ -1148,7 +1148,7 @@ project cannot find at all.
 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | normative design |
 | [`docs/API.md`](API.md) | REST, WebSocket and CLI `--json` reference |
 | [`docs/ROUTING.md`](ROUTING.md) | aliases, chains, strategies, failover |
-| [`docs/AGENTS.md`](AGENTS.md) | MCP registration per harness, and the 24 tools |
+| [`docs/AGENTS.md`](AGENTS.md) | MCP registration per harness, and the 31 tools |
 | [`docs/MIGRATION.md`](MIGRATION.md) | coming from LocalRouter |
 | [`docs/LICENSING.md`](LICENSING.md) | MIT OR Apache-2.0, and the one GPL crate |
 | [`config.example.toml`](../config.example.toml) | every key, commented, at its default |

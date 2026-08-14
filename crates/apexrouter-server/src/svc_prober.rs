@@ -32,7 +32,7 @@ pub struct ServiceStatusCache {
 }
 
 impl ServiceStatusCache {
-    /// Snapshot every known status (for `GET /v1/services` later).
+    /// Snapshot every known status (`GET /v1/services` and `GET /v1/studio`).
     pub fn all(&self) -> Vec<ServiceStatus> {
         self.inner
             .read()

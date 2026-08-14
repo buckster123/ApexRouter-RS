@@ -1742,6 +1742,24 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/TunnelStatus' }
 
+  /v1/services:
+    get:
+      operationId: listServices
+      x-listener: [control]
+      tags: [studio]
+      summary: Every ServiceRecord plus last probe liveness.
+      description: >-
+        The svc_prober cache, merged with on-disk ServiceRecords. Unprobed rows
+        are `unknown`. Comfy lanes are here, never in `/v1/backends` (STUDIO.md S2).
+      responses:
+        '200':
+          description: Service status list.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ServiceStatus' }
+
   /v1/studio:
     get:
       operationId: studioStatus
@@ -3562,6 +3580,14 @@ components:
     StudioUpPath:
       type: string
       enum: [wake, converge, rent]
+    ServiceStatus:
+      type: object
+      required: [record, liveness, last_probe_unix]
+      properties:
+        record: { type: object, additionalProperties: true }
+        liveness: { type: object, additionalProperties: true }
+        observed_vram_mb: { type: integer, nullable: true }
+        last_probe_unix: { type: integer, format: int64 }
     StudioStatus:
       type: object
       required: [next_up_path, summary]

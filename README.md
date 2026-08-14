@@ -190,10 +190,11 @@ apexrouter approvals grant <id>
 claude mcp add apexrouter -- /path/to/apexrouter mcp
 ```
 
-**24 tools** — `apexrouter_status` first in any session (it hands back the base URL and the model
+**31 tools** — `apexrouter_status` first in any session (it hands back the base URL and the model
 string to use), then `models` / `rig` / `fit` / `up` / `swap` / `route_set` / `logs` / `usage` /
-`smoke` / `diagnose`, HuggingFace search-and-fetch, and the money-gated `vast_*` trio. They work
-with the daemon down, answering from `$STATE` and saying so.
+`smoke` / `diagnose`, HuggingFace search-and-fetch, studio up/down, and the money-gated `vast_*`
+verbs (rent, wake, destroy, park, forget, tunnel). They work with the daemon down, answering
+from `$STATE` and saying so.
 
 Edge boxes run the same binary as a thin proxy to a fat node, so only one machine holds credentials:
 

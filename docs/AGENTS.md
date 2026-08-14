@@ -48,7 +48,7 @@ does. `apexrouter_models` (MCP) or `GET /v1/models` lists every routable string.
 
 ## 2. Registering the MCP server
 
-One binary, one verb: `apexrouter mcp`. Newline-delimited JSON-RPC 2.0 over **stdio**, 24 tools,
+One binary, one verb: `apexrouter mcp`. Newline-delimited JSON-RPC 2.0 over **stdio**, 31 tools,
 all prefixed `apexrouter_`. Nothing but protocol JSON reaches stdout; every log line goes to
 stderr.
 
@@ -213,14 +213,14 @@ Verified: a client asking for `2025-06-18` gets `2025-06-18`, plus `serverInfo` 
 
 ---
 
-## 3. The 24 tools, grouped by what they cost
+## 3. The 31 tools, grouped by what they cost
 
 Full descriptions come from `tools/list` and are deliberately long and operational — an agent
 should get from `apexrouter_status` to a working `OPENAI_BASE_URL` without reading a doc.
 
 | Free and read-only | Starts or stops things | **Spends money** |
 |---|---|---|
-| `status` `models` `rig` `fit` `logs` `usage` `recipe_list` `vast_offers` `diagnose` `smoke` `compare` `hf_search` `hf_files` | `up` `endpoint_start` `endpoint_stop` `swap` `route_set` `backend_set` `recipe_save` `recipe_run` `hf_get` (bandwidth + disk) | `vast_rent` `vast_destroy` |
+| `status` `models` `rig` `fit` `logs` `usage` `recipe_list` `vast_offers` `diagnose` `smoke` `compare` `hf_search` `hf_files` `studio_status` | `up` `endpoint_start` `endpoint_stop` `swap` `route_set` `backend_set` `recipe_save` `recipe_run` `hf_get` (bandwidth + disk) `studio_down` `vast_park` `vast_tunnel` `vast_forget` | `vast_rent` `vast_destroy` `studio_up` `vast_wake` |
 
 Money rules, enforced in the daemon rather than by prompt:
 
@@ -264,7 +264,7 @@ printf '%s\n' \
  | apexrouter mcp
 ```
 
-Expect two single-line JSON responses and 24 tools. Anything non-JSON on stdout is a bug worth
+Expect two single-line JSON responses and 31 tools. Anything non-JSON on stdout is a bug worth
 reporting — that channel is the protocol.
 
 ---

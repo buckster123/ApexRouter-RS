@@ -62,9 +62,10 @@ endpoints, rented vast.ai boxes, and managed providers — behind one stable bas
 apexrouter_status first: it returns the OPENAI_BASE_URL and the `model` string to use. Then \
 apexrouter_models before choosing a model id, apexrouter_fit before starting anything large, \
 apexrouter_up to start and bind in one call, and apexrouter_logs when a start failed. Tools \
-that spend money (apexrouter_vast_rent, apexrouter_vast_destroy) refuse without \
-`confirm: true` and return a priced dry run instead — show it to the human and get an \
-explicit yes before resending.";
+that spend money (apexrouter_vast_rent, apexrouter_vast_destroy, apexrouter_studio_up, \
+apexrouter_vast_wake) refuse without `confirm: true` and a positive max_usd_per_hour \
+and return a priced dry run instead — show it to the human and get an explicit yes \
+before resending. Studio down parks; it never destroys.";
 
 /// A JSON-RPC error. Reserved for protocol breakage; a failed tool is a **result** with
 /// `isError: true`.
@@ -294,6 +295,13 @@ async fn route(b: &dyn McpBackend, name: &str, a: &Value) -> ToolResult {
         "apexrouter_vast_offers" => b.vast_offers(a).await,
         "apexrouter_vast_rent" => b.vast_rent(a).await,
         "apexrouter_vast_destroy" => b.vast_destroy(a).await,
+        "apexrouter_studio_status" => b.studio_status().await,
+        "apexrouter_studio_up" => b.studio_up(a).await,
+        "apexrouter_studio_down" => b.studio_down().await,
+        "apexrouter_vast_park" => b.vast_park(a).await,
+        "apexrouter_vast_wake" => b.vast_wake(a).await,
+        "apexrouter_vast_tunnel" => b.vast_tunnel(a).await,
+        "apexrouter_vast_forget" => b.vast_forget(a).await,
         "apexrouter_compare" => b.compare(a).await,
         other => Err(ToolError::with_data(
             format!("unknown tool `{other}`"),
@@ -585,6 +593,45 @@ mod tests {
         assert_eq!(r["isError"], json!(true));
         let text = r["content"][0]["text"].as_str().unwrap_or_default();
         assert!(text.contains("destroyed NOTHING"), "{text}");
+
+        std::env::remove_var("APEXROUTER_HOME");
+    }
+
+    #[tokio::test]
+    async fn studio_up_and_vast_wake_without_confirm_spend_nothing() {
+        let _guard = crate::daemon::testenv::lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let b = local_at(dir.path());
+
+        let up = call_tool(
+            &b,
+            "apexrouter_studio_up",
+            &json!({ "max_usd_per_hour": 1.5 }),
+        )
+        .await;
+        assert_eq!(up["isError"], json!(true));
+        let text = up["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("created NOTHING"), "{text}");
+
+        let wake = call_tool(
+            &b,
+            "apexrouter_vast_wake",
+            &json!({ "id": "12345", "max_usd_per_hour": 1.5 }),
+        )
+        .await;
+        assert_eq!(wake["isError"], json!(true));
+        let text = wake["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("woke NOTHING"), "{text}");
+
+        let park = call_tool(&b, "apexrouter_vast_park", &json!({ "id": "12345" })).await;
+        assert_eq!(park["isError"], json!(true));
+        let text = park["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("parked NOTHING"), "{text}");
+
+        let forget = call_tool(&b, "apexrouter_vast_forget", &json!({ "id": "12345" })).await;
+        assert_eq!(forget["isError"], json!(true));
+        let text = forget["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("forgotten NOTHING"), "{text}");
 
         std::env::remove_var("APEXROUTER_HOME");
     }

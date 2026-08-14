@@ -54,6 +54,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,28 @@ const USER_HZ: f64 = 100.0;
 
 /// Fallback origin for `uptime` when `/proc` cannot be read: first touch of a legacy route.
 static START: OnceLock<Instant> = OnceLock::new();
+
+/// `GET`/`HEAD /providers` hits this process. D9 removes the route at 1.0.
+static LEGACY_PROVIDERS: AtomicU64 = AtomicU64::new(0);
+/// `POST /switch` hits this process. D9 removes the route at 1.0.
+static LEGACY_SWITCH: AtomicU64 = AtomicU64::new(0);
+
+/// Hits on the two legacy routes D9 will remove. `/health` is excluded — ApexRouter itself
+/// polls it, so counting that would warn on every healthy daemon.
+pub fn legacy_traffic_hits() -> (u64, u64) {
+    (
+        LEGACY_PROVIDERS.load(Ordering::Relaxed),
+        LEGACY_SWITCH.load(Ordering::Relaxed),
+    )
+}
+
+fn note_legacy_providers() {
+    LEGACY_PROVIDERS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_legacy_switch() {
+    LEGACY_SWITCH.fetch_add(1, Ordering::Relaxed);
+}
 
 // ---------------------------------------------------------------------------------------
 // GET /health
@@ -129,6 +152,7 @@ fn process_uptime_secs() -> f64 {
 /// The **exact** legacy JSON shape (`active`, `target`, `providers{}`, `local_instances[]`)
 /// plus additive `endpoints[]` and `routes[]`.
 pub async fn legacy_providers(State(r): State<Router>) -> Json<Value> {
+    note_legacy_providers();
     let cfg = r.cfg.load_full();
     let view = active_view(&r);
     let backends = r.registry().snapshot();
@@ -382,6 +406,7 @@ fn load_routes_json() -> Vec<Value> {
 /// The legacy switch verb, retargeting `default_alias`. Extended with
 /// `{"provider":"endpoint","id":…}` and `{"alias":…}`.
 pub async fn legacy_switch(State(r): State<Router>, headers: HeaderMap, body: Bytes) -> Response {
+    note_legacy_switch();
     if let Err(e) = require_same_origin(&headers) {
         return switch_error(&e);
     }
@@ -2034,5 +2059,15 @@ mod tests {
             "seconds precision, as the old TUI parses: {ts}"
         );
         chrono::DateTime::parse_from_rfc3339(&ts).expect("valid RFC 3339");
+    }
+
+    #[test]
+    fn legacy_traffic_counters_move_on_note() {
+        let (p0, s0) = super::legacy_traffic_hits();
+        super::note_legacy_providers();
+        super::note_legacy_switch();
+        let (p1, s1) = super::legacy_traffic_hits();
+        assert_eq!(p1, p0 + 1);
+        assert_eq!(s1, s0 + 1);
     }
 }
