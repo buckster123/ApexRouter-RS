@@ -161,10 +161,16 @@ impl Telemetry {
         }
     }
 
-    /// Record a finished request and broadcast it, if anybody is listening.
+    /// Record a finished request as a **producer**: counters, ring, and a broadcast if
+    /// anybody is listening.
     ///
     /// The counters are updated unconditionally; the `Event` is only built — and the record
     /// only cloned — when `tx.receiver_count() > 0`.
+    ///
+    /// A subscriber of `RequestFinished` must call [`observe_finished`] instead. Feeding
+    /// this method from the same bus it emits on recounts the same finish until the
+    /// broadcast lags (audit F001: the live daemon sat at 170 % CPU with
+    /// `apexrouter_requests_total` in the hundreds of billions).
     pub fn record(&self, r: RequestRecord) {
         self.observe(&r);
         if self.tx.receiver_count() > 0 {
@@ -175,11 +181,16 @@ impl Telemetry {
                 self.broadcasts.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut ring = self.lock_ring();
-        while ring.len() >= self.ring_capacity {
-            ring.pop_front();
-        }
-        ring.push_back(r);
+        self.push_ring(r);
+    }
+
+    /// Fold a finished request into the counters and the ring. Does **not** broadcast.
+    ///
+    /// This is the method a `RequestFinished` subscriber must call. [`record`] is the
+    /// producer API and will re-emit the event on `tx`.
+    pub fn observe_finished(&self, r: RequestRecord) {
+        self.observe(&r);
+        self.push_ring(r);
     }
 
     /// The most recent records, optionally filtered.
@@ -477,6 +488,15 @@ impl Telemetry {
             total_completion,
             rows,
         }
+    }
+
+    /// Push `r` onto the bounded ring, dropping the oldest when full.
+    fn push_ring(&self, r: RequestRecord) {
+        let mut ring = self.lock_ring();
+        while ring.len() >= self.ring_capacity {
+            ring.pop_front();
+        }
+        ring.push_back(r);
     }
 
     /// Fold one finished request into the monotonic counters.
@@ -1004,6 +1024,64 @@ mod tests {
             t.broadcasts(),
             1,
             "last receiver gone: back to not serialising"
+        );
+    }
+
+    #[test]
+    fn observe_finished_updates_counters_without_broadcasting() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let t = Telemetry::new(tx, 16);
+        t.observe_finished(rec(Some("auto"), Some("local-a"), 200));
+        assert!(
+            rx.try_recv().is_err(),
+            "a subscriber must not see an event it just observed"
+        );
+        assert_eq!(t.broadcasts(), 0);
+        assert_eq!(t.recent(10, None, None).len(), 1, "the ring still records");
+        let body = t.prometheus(&BackendRegistry::new(), None);
+        assert!(
+            body.contains(
+                "apexrouter_requests_total{alias=\"auto\",backend=\"local-a\",status=\"200\"} 1"
+            ),
+            "one observe, one count:\n{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attach_loop_that_observes_counts_each_finish_once() {
+        // The F001 shape: a subscriber on Telemetry's own `tx` folds finishes in.
+        // `observe_finished` must leave the count at 1. `record` here would re-emit
+        // and the loop would spin until the channel lagged.
+        let (tx, _keep_open) = broadcast::channel(64);
+        let t = std::sync::Arc::new(Telemetry::new(tx.clone(), 16));
+        let mut rx = tx.subscribe();
+        let tel = std::sync::Arc::clone(&t);
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(Event::RequestFinished { record }) => tel.observe_finished(*record),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        tx.send(Event::RequestFinished {
+            record: Box::new(rec(Some("auto"), Some("local-a"), 200)),
+        })
+        .expect("the attach task is subscribed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let body = t.prometheus(&BackendRegistry::new(), None);
+        assert!(
+            body.contains(
+                "apexrouter_requests_total{alias=\"auto\",backend=\"local-a\",status=\"200\"} 1"
+            ),
+            "one finish must become one count, not a livelock:\n{body}"
+        );
+        assert_eq!(
+            t.broadcasts(),
+            0,
+            "the attach path must never re-emit RequestFinished"
         );
     }
 

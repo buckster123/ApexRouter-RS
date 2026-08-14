@@ -283,7 +283,9 @@ pub async fn build_state(
     api::requests::attach(&state.tx);
 
     // Prometheus counters: same bus, same startup rule. Without a subscriber at boot,
-    // `GET /metrics` would only ever show gauges from the registry.
+    // `GET /metrics` would only ever show gauges from the registry. The attach must
+    // call `observe_finished`, never `record` — `record` re-emits `RequestFinished`
+    // on this same channel (audit F001).
     attach_telemetry(&state);
 
     // Jobs: crash-recovery and WS broadcasts must be live *before* any handler can
@@ -296,13 +298,18 @@ pub async fn build_state(
 }
 
 /// Feed [`AppState::telemetry`] from `RequestFinished` events for the life of the process.
+///
+/// Uses [`apexrouter_router::Telemetry::observe_finished`], not
+/// [`apexrouter_router::Telemetry::record`]. `record` is a producer: it observes
+/// **and** broadcasts. This task is already a receiver on that broadcast, so `record`
+/// here recounts the same finish until the channel lags.
 fn attach_telemetry(state: &Arc<AppState>) {
     let mut rx = state.tx.subscribe();
     let telemetry = Arc::clone(&state.telemetry);
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
-                Ok(Event::RequestFinished { record }) => telemetry.record(*record),
+                Ok(Event::RequestFinished { record }) => telemetry.observe_finished(*record),
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!(missed = n, "telemetry lagged the broadcast");
