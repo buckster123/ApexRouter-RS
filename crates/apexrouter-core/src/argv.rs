@@ -525,9 +525,8 @@ pub fn plan_container(
     };
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
-    let onstart;
 
-    match launch_in.runtime {
+    let onstart = match launch_in.runtime {
         ContainerRuntime::LlamaCpp => {
             let repo = required(launch_in.model_repo.as_deref(), "MODEL_REPO")?;
             let quant = required(launch_in.model_quant.as_deref(), "MODEL_QUANT")?;
@@ -573,7 +572,7 @@ pub fn plan_container(
             env.insert("LLAMA_CPP_REPO".into(), llama_repo);
             env.insert("LLAMA_CPP_REF".into(), llama_ref);
 
-            onstart = "bash /app/launch.sh > /var/log/launch.log 2>&1 &".to_owned();
+            "bash /app/launch.sh > /var/log/launch.log 2>&1 &".to_owned()
         }
         ContainerRuntime::Vllm => {
             let model_id = required(launch_in.model_id.as_deref(), "MODEL_ID")?;
@@ -614,9 +613,9 @@ pub fn plan_container(
                 launch_in.reasoning_parser.clone().unwrap_or_default(),
             );
 
-            onstart = "bash /app/launch_vllm.sh > /var/log/launch.log 2>&1 &".to_owned();
+            "bash /app/launch_vllm.sh > /var/log/launch.log 2>&1 &".to_owned()
         }
-    }
+    };
 
     if image_type == ImageType::Builder && !warnings.iter().any(|w| w == FORK_WARNING) {
         warnings.push(BUILDER_WARNING.to_owned());
