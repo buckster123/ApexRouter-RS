@@ -79,10 +79,7 @@ pub async fn verify_serving(
             return Ok(true);
         }
     }
-    if !alias.is_empty() && probe.models.iter().any(|m| m.id == alias) {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(!alias.is_empty() && probe.models.iter().any(|m| m.id == alias))
 }
 
 /// Compare two model paths the way an operator would.

@@ -209,6 +209,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         // The gauge is ours whatever happened. Saturating, so a double decrement can never
         // wrap a u32 into four billion in-flight requests.
+        #[allow(deprecated)] // fetch_update -> try_update in Rust 1.100; keep pre-1.100 compat.
         let _ = self
             .backend
             .inflight
