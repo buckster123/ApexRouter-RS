@@ -545,6 +545,7 @@ impl WarmSlot {
 
         // Claim a place in the bounded queue, or overflow. One CAS, so two requests cannot
         // both see `max - 1` and both park.
+        #[allow(deprecated)] // fetch_update -> try_update in Rust 1.100; keep pre-1.100 compat.
         let depth = match self
             .parked
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -650,6 +651,7 @@ struct DepthGuard {
 
 impl Drop for DepthGuard {
     fn drop(&mut self) {
+        #[allow(deprecated)] // fetch_update -> try_update in Rust 1.100; keep pre-1.100 compat.
         let now = self
             .slot
             .parked
@@ -732,6 +734,7 @@ impl WarmWindow {
         let until = now
             .saturating_add(self.slot.budget_ms.load(Ordering::Acquire))
             .max(1);
+        #[allow(deprecated)] // fetch_update -> try_update in Rust 1.100; keep pre-1.100 compat.
         let armed = self
             .slot
             .until_ms
@@ -774,6 +777,7 @@ impl WarmWindow {
         // After the deadline is cleared and the epoch is bumped, both release-ordered: a
         // waiter woken here re-reads them and must not see the state it parked under.
         self.slot.notify.notify_waiters();
+        #[allow(deprecated)] // fetch_update -> try_update in Rust 1.100; keep pre-1.100 compat.
         let _ = self
             .open
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
