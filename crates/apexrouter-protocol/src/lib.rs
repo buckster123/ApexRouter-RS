@@ -82,6 +82,8 @@ pub const DEFAULT_STUDIO_PORT_RANGE: (u16, u16) = (8810, 8819);
 pub const STUDIO_VIDEO_PORT: u16 = 8811;
 /// Fixed local tunnel for the studio image (ComfyUI) lane. Promise: forever 8812.
 pub const STUDIO_IMAGE_PORT: u16 = 8812;
+/// Fixed local tunnel for the studio MiniMax H3 (`vLLM-Omni`, zero ComfyUI) lane. Promise: forever 8813.
+pub const STUDIO_H3_PORT: u16 = 8813;
 /// Model names that ALWAYS fall through to the default alias, so smoke.sh's hardcoded
 /// `"model":"x"` and an absent model field keep working regardless of `unknown_model`.
 pub const LEGACY_MODEL_NAMES: &[&str] = &["", "x", "auto", "default"];
@@ -106,7 +108,9 @@ mod tests {
         assert_eq!(DEFAULT_STUDIO_PORT_RANGE, (8810, 8819));
         assert_eq!(STUDIO_VIDEO_PORT, 8811);
         assert_eq!(STUDIO_IMAGE_PORT, 8812);
+        assert_eq!(STUDIO_H3_PORT, 8813);
         assert!(is_studio_reserved_port(8811));
+        assert!(is_studio_reserved_port(8813));
         assert!(!is_studio_reserved_port(8800));
         assert_eq!(LEGACY_MODEL_NAMES, &["", "x", "auto", "default"]);
     }

@@ -430,6 +430,11 @@ pub struct DockerCfg {
     /// published `cu128` / `cu128-20260807` digest is [`PUBLISHED_STUDIO_DIGEST`].
     #[serde(default)]
     pub studio_digest: String,
+    /// Zero-ComfyUI MiniMax H3 (`vLLM-Omni`) studio image (`docker/h3/`).
+    pub studio_h3: String,
+    /// Image digest (`sha256:` + 64 hex) pinned before any `ImageType::StudioH3` rent.
+    #[serde(default)]
+    pub studio_h3_digest: String,
 }
 
 /// Digest of `ghcr.io/buckster123/vastai-studio:cu128` from GHA run 31216469130
@@ -463,6 +468,8 @@ impl Default for DockerCfg {
             vllm: "ghcr.io/buckster123/vastai-gguf:vllm".to_owned(),
             studio: "ghcr.io/buckster123/vastai-studio:cu128".to_owned(),
             studio_digest: String::new(),
+            studio_h3: "ghcr.io/buckster123/vastai-h3:cu128".to_owned(),
+            studio_h3_digest: String::new(),
         }
     }
 }
@@ -476,6 +483,16 @@ impl DockerCfg {
     /// Image ref vast will pull: `studio@sha256:…` when pinned, else the floating tag.
     pub fn studio_ref(&self) -> String {
         pin_image_digest(&self.studio, &self.studio_digest)
+    }
+
+    /// `true` when [`Self::studio_h3_digest`] is a `sha256:` + 64 hex digits.
+    pub fn studio_h3_digest_is_pinned(&self) -> bool {
+        digest_looks_pinned(&self.studio_h3_digest)
+    }
+
+    /// Image ref vast will pull for `ImageType::StudioH3`: `studio_h3@sha256:…` when pinned.
+    pub fn studio_h3_ref(&self) -> String {
+        pin_image_digest(&self.studio_h3, &self.studio_h3_digest)
     }
 }
 
@@ -1191,6 +1208,7 @@ impl Config {
             ImageType::Builder => self.docker.builder.clone(),
             ImageType::Vllm => self.docker.vllm.clone(),
             ImageType::Studio => self.docker.studio_ref(),
+            ImageType::StudioH3 => self.docker.studio_h3_ref(),
         }
     }
 
