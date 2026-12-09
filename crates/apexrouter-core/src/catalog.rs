@@ -627,6 +627,41 @@ pub fn default_profiles() -> Vec<SearchProfile> {
             image_type: ImageType::Studio,
             extra: serde_json::Map::new(),
         },
+        SearchProfile {
+            id: id_from("studio-h3-96gb", ProfileId::parse),
+            label: "MiniMax H3 96 GB (2× ~48 GB, FP8 TP=2, zero ComfyUI)".to_string(),
+            gpu_names: vec![
+                "RTX 4090".to_string(),
+                "RTX 4090 D".to_string(),
+                "RTX 5090".to_string(),
+            ],
+            num_gpus_min: 2,
+            num_gpus_max: 2,
+            max_dph: Some(Money::from_usd(1.60)),
+            min_reliability: 0.98,
+            min_inet_down: 500,
+            min_disk_gb: 250,
+            min_cuda: Some(12.4),
+            geo: GeoFilter::Any,
+            image_type: ImageType::StudioH3,
+            extra: serde_json::Map::new(),
+        },
+        SearchProfile {
+            id: id_from("studio-h3-80gb", ProfileId::parse),
+            label: "MiniMax H3 80 GB (1× H100 SXM/NVL/PCIE, FP8 + offload, zero ComfyUI)"
+                .to_string(),
+            gpu_names: h100(),
+            num_gpus_min: 1,
+            num_gpus_max: 1,
+            max_dph: Some(Money::from_usd(2.50)),
+            min_reliability: 0.98,
+            min_inet_down: 500,
+            min_disk_gb: 250,
+            min_cuda: Some(12.4),
+            geo: GeoFilter::Any,
+            image_type: ImageType::StudioH3,
+            extra: serde_json::Map::new(),
+        },
     ]
 }
 
@@ -705,6 +740,150 @@ pub fn ensure_studio_seeds(paths: &Paths, studio_image: &str) -> Result<()> {
         }
         if !cat.recipes.iter().any(|r| r.id.as_str() == "studio-96gb") {
             cat.recipes.push(default_studio_recipe(studio_image));
+            dirty = true;
+        }
+        if dirty {
+            write_file(&store, &file, &cat)?;
+        }
+        Ok(())
+    })
+}
+
+/// Seed recipe for zero-ComfyUI MiniMax H3 (`vLLM-Omni`) on a dual-48 GB (96 GB) host.
+///
+/// Serves `MiniMaxAI/MiniMax-H3` with FP8 quantization + TP=2 across GPUs `0,1`,
+/// tunneled to fixed local port **8813** (`Imaginarium-RS` `[minimax_omni]` default).
+pub fn default_studio_h3_96gb_recipe(h3_image: &str) -> Recipe {
+    use apexrouter_protocol::{studio_h3_96gb_services, StudioLaunch};
+    let now = now_unix();
+    Recipe {
+        id: id_from("studio-h3-96gb", RecipeId::parse),
+        label: "MiniMax H3 96 GB (vLLM-Omni FP8 TP=2, zero ComfyUI)".to_string(),
+        description: Some(
+            "Dedicated MiniMaxAI/MiniMax-H3 vLLM-Omni server on 2×48 GB (★140330 or profile \
+             fallback), tunneled to fixed local port 8813 for Imaginarium-RS Ref2VA & Lip-Sync."
+                .into(),
+        ),
+        kind: RecipeKind::VastStudio {
+            profile: id_from("studio-h3-96gb", ProfileId::parse),
+            machine_id: Some(140_330),
+            launch: StudioLaunch {
+                image: h3_image.to_owned(),
+                image_type: ImageType::StudioH3,
+                disk_gb: 250,
+                env: std::collections::BTreeMap::from([
+                    ("HOST".into(), "127.0.0.1".into()),
+                    ("H3_PORT".into(), "8000".into()),
+                    ("MODEL_SOURCE".into(), "hf".into()),
+                    ("H3_MODEL_REPO".into(), "MiniMaxAI/MiniMax-H3".into()),
+                    ("H3_QUANT".into(), "fp8".into()),
+                    ("H3_TP".into(), "2".into()),
+                    ("H3_TEXT_ENCODER_TP".into(), "2".into()),
+                    ("H3_CPU_OFFLOAD".into(), "0".into()),
+                    ("H3_VAE_TILING".into(), "1".into()),
+                ]),
+                onstart: "bash /app/h3.sh > /var/log/h3.log 2>&1 &".into(),
+                host: "127.0.0.1".into(),
+                expose_public: false,
+                services: studio_h3_96gb_services(),
+            },
+        },
+        provenance: Provenance2 {
+            discovered_at_unix: now,
+            size_bytes: None,
+            source: "seed:minimax-h3-vllm-omni".into(),
+            fit: None,
+        },
+        created_at_unix: now,
+        updated_at_unix: now,
+    }
+}
+
+/// Seed recipe for zero-ComfyUI MiniMax H3 (`vLLM-Omni`) on a single 80/96 GB GPU.
+///
+/// Serves `MiniMaxAI/MiniMax-H3` with FP8 quantization + CPU offload + VAE tiling on GPU `0`,
+/// tunneled to fixed local port **8813**.
+pub fn default_studio_h3_80gb_recipe(h3_image: &str) -> Recipe {
+    use apexrouter_protocol::{studio_h3_80gb_services, StudioLaunch};
+    let now = now_unix();
+    Recipe {
+        id: id_from("studio-h3-80gb", RecipeId::parse),
+        label: "MiniMax H3 80/96 GB (1× GPU vLLM-Omni FP8 + offload, zero ComfyUI)".to_string(),
+        description: Some(
+            "Dedicated MiniMaxAI/MiniMax-H3 vLLM-Omni server on 1× H100/A100/RTX PRO 6000, \
+             tunneled to fixed local port 8813 for Imaginarium-RS Ref2VA & Lip-Sync."
+                .into(),
+        ),
+        kind: RecipeKind::VastStudio {
+            profile: id_from("studio-h3-80gb", ProfileId::parse),
+            machine_id: None,
+            launch: StudioLaunch {
+                image: h3_image.to_owned(),
+                image_type: ImageType::StudioH3,
+                disk_gb: 250,
+                env: std::collections::BTreeMap::from([
+                    ("HOST".into(), "127.0.0.1".into()),
+                    ("H3_PORT".into(), "8000".into()),
+                    ("MODEL_SOURCE".into(), "hf".into()),
+                    ("H3_MODEL_REPO".into(), "MiniMaxAI/MiniMax-H3".into()),
+                    ("H3_QUANT".into(), "fp8".into()),
+                    ("H3_TP".into(), "1".into()),
+                    ("H3_TEXT_ENCODER_TP".into(), "1".into()),
+                    ("H3_CPU_OFFLOAD".into(), "1".into()),
+                    ("H3_VAE_TILING".into(), "1".into()),
+                ]),
+                onstart: "bash /app/h3.sh > /var/log/h3.log 2>&1 &".into(),
+                host: "127.0.0.1".into(),
+                expose_public: false,
+                services: studio_h3_80gb_services(),
+            },
+        },
+        provenance: Provenance2 {
+            discovered_at_unix: now,
+            size_bytes: None,
+            source: "seed:minimax-h3-vllm-omni".into(),
+            fit: None,
+        },
+        created_at_unix: now,
+        updated_at_unix: now,
+    }
+}
+
+/// Ensure the `studio-h3-96gb` and `studio-h3-80gb` profiles + recipes exist in `$STATE/catalog.toml`.
+///
+/// Idempotent: existing rows with the same id are preserved (hand edits win).
+///
+/// # Errors
+/// Propagates catalog I/O / parse failures.
+pub fn ensure_studio_h3_seeds(paths: &Paths, h3_image: &str) -> Result<()> {
+    let store = Store::new(paths.clone());
+    store.with_state_lock_exclusive(|| {
+        let file = paths.catalog_file();
+        let mut cat = read_file(&file)?;
+        let mut dirty = false;
+        let defaults = default_profiles();
+        for pid in ["studio-h3-96gb", "studio-h3-80gb"] {
+            if !cat.profiles.iter().any(|p| p.id.as_str() == pid) {
+                if let Some(p) = defaults.iter().find(|p| p.id.as_str() == pid).cloned() {
+                    cat.profiles.push(p);
+                    dirty = true;
+                }
+            }
+        }
+        if !cat
+            .recipes
+            .iter()
+            .any(|r| r.id.as_str() == "studio-h3-96gb")
+        {
+            cat.recipes.push(default_studio_h3_96gb_recipe(h3_image));
+            dirty = true;
+        }
+        if !cat
+            .recipes
+            .iter()
+            .any(|r| r.id.as_str() == "studio-h3-80gb")
+        {
+            cat.recipes.push(default_studio_h3_80gb_recipe(h3_image));
             dirty = true;
         }
         if dirty {

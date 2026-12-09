@@ -812,6 +812,7 @@ fn image_type_flag(t: ImageType) -> &'static str {
         ImageType::Builder => "builder",
         ImageType::Vllm => "vllm",
         ImageType::Studio => "studio",
+        ImageType::StudioH3 => "studio_h3",
     }
 }
 

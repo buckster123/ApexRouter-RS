@@ -201,6 +201,7 @@ fn image_type_from_index(i: i32) -> ImageType {
         1 => ImageType::Builder,
         2 => ImageType::Vllm,
         3 => ImageType::Studio,
+        4 => ImageType::StudioH3,
         _ => ImageType::Prebuilt,
     }
 }
@@ -212,6 +213,7 @@ fn image_type_to_index(t: ImageType) -> i32 {
         ImageType::Builder => 1,
         ImageType::Vllm => 2,
         ImageType::Studio => 3,
+        ImageType::StudioH3 => 4,
     }
 }
 

@@ -859,9 +859,16 @@ fn studio_to_container(
     docker: &apexrouter_core::config::DockerCfg,
 ) -> ContainerLaunch {
     let image = if launch.image.is_empty() {
-        docker.studio_ref()
+        match launch.image_type {
+            ImageType::StudioH3 => docker.studio_h3_ref(),
+            _ => docker.studio_ref(),
+        }
     } else {
-        apexrouter_core::config::pin_image_digest(&launch.image, &docker.studio_digest)
+        let digest = match launch.image_type {
+            ImageType::StudioH3 => &docker.studio_h3_digest,
+            _ => &docker.studio_digest,
+        };
+        apexrouter_core::config::pin_image_digest(&launch.image, digest)
     };
     let mut env = launch.env.clone();
     if let Some(plan) = launch
@@ -883,10 +890,19 @@ fn studio_to_container(
             NglPlan::Auto => {}
         }
     }
+    let runtime = if launch
+        .services
+        .iter()
+        .any(|s| matches!(s.runtime, apexrouter_protocol::ServiceRuntime::VllmOmni))
+    {
+        ContainerRuntime::Vllm
+    } else {
+        ContainerRuntime::LlamaCpp
+    };
     ContainerLaunch {
-        runtime: ContainerRuntime::LlamaCpp,
+        runtime,
         image,
-        image_type: ImageType::Studio,
+        image_type: launch.image_type,
         disk_gb: launch.disk_gb,
         env,
         onstart: launch.onstart.clone(),
@@ -994,17 +1010,21 @@ fn require_studio_digest(
     docker: &apexrouter_core::config::DockerCfg,
     image_type: ImageType,
 ) -> Result<(), ApiError> {
-    if image_type != ImageType::Studio {
-        return Ok(());
-    }
-    if !docker.studio_digest_is_pinned() {
-        return Err(ApiError::conflict(format!(
+    match image_type {
+        ImageType::Studio if !docker.studio_digest_is_pinned() => Err(ApiError::conflict(format!(
             "studio image `{}` has no pinned [docker] studio_digest (need sha256: + 64 hex) \
              — refusing to rent a floating tag (a 401 pull still bills the box)",
             docker.studio
-        )));
+        ))),
+        ImageType::StudioH3 if !docker.studio_h3_digest_is_pinned() => {
+            Err(ApiError::conflict(format!(
+                "studio H3 image `{}` has no pinned [docker] studio_h3_digest (need sha256: + 64 hex) \
+                 — refusing to rent a floating tag (build vastai-h3:cu128 via GHA and pin its digest)",
+                docker.studio_h3
+            )))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn plan_launch(launch: &mut StudioLaunch) -> anyhow::Result<()> {
@@ -1252,6 +1272,26 @@ mod tests {
         require_studio_digest(&pinned, ImageType::Studio).expect_err("a placeholder is not a pin");
         pinned.studio_digest = apexrouter_core::config::PUBLISHED_STUDIO_DIGEST.to_owned();
         require_studio_digest(&pinned, ImageType::Studio).expect("pinned");
+
+        // StudioH3 obeys the exact same fail-closed digest gate, independently of studio_digest.
+        let h3_err = require_studio_digest(&pinned, ImageType::StudioH3)
+            .expect_err("empty studio_h3_digest must fail closed");
+        assert!(
+            h3_err.body.message.contains("studio_h3_digest"),
+            "{}",
+            h3_err.body.message
+        );
+        pinned.studio_h3_digest =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        require_studio_digest(&pinned, ImageType::StudioH3).expect("pinned h3");
+        let h3_recipe = apexrouter_core::catalog::default_studio_h3_96gb_recipe(&pinned.studio_h3);
+        let apexrouter_protocol::RecipeKind::VastStudio { launch, .. } = h3_recipe.kind else {
+            panic!("expected VastStudio");
+        };
+        let c = studio_to_container(&launch, &pinned);
+        assert_eq!(c.image_type, ImageType::StudioH3);
+        assert_eq!(c.runtime, apexrouter_protocol::ContainerRuntime::Vllm);
+        assert!(c.image.ends_with(&pinned.studio_h3_digest));
     }
 
     #[test]

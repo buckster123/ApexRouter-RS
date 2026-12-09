@@ -27,6 +27,8 @@ pub enum ServiceRuntime {
     LlamaCpp,
     /// vLLM OpenAI path.
     Vllm,
+    /// `vLLM-Omni` multimodal diffusion/video server (MiniMax H3 `/v1/videos`, zero ComfyUI).
+    VllmOmni,
     /// ComfyUI — image or video lane. Never a Backend.
     ComfyUi,
 }
@@ -365,6 +367,51 @@ pub fn studio_96gb_services() -> Vec<ServiceSpec> {
     ]
 }
 
+/// Seed helper: zero-ComfyUI MiniMax H3 (`vLLM-Omni`) on a dual-48 GB (96 GB) box (e.g. ★140330).
+///
+/// Runs `MiniMaxAI/MiniMax-H3` with `--quantization fp8 --tensor-parallel-size 2` across
+/// both GPUs (`0`, `1`) on in-container `:8000` tunneled to fixed local port **8813**
+/// ([`crate::STUDIO_H3_PORT`]).
+pub fn studio_h3_96gb_services() -> Vec<ServiceSpec> {
+    vec![ServiceSpec {
+        name: "h3-omni".into(),
+        runtime: ServiceRuntime::VllmOmni,
+        port: 8000,
+        devices: vec!["0".into(), "1".into()],
+        reserved_mb: 44_000,
+        env: BTreeMap::new(),
+        health: ServiceHealthProbe::HttpGet {
+            path: "/health".into(),
+            body_contains: None,
+        },
+        routing: ServiceRouting::LocalOnly,
+        fit: None,
+        local_port: Some(crate::STUDIO_H3_PORT),
+    }]
+}
+
+/// Seed helper: zero-ComfyUI MiniMax H3 (`vLLM-Omni`) on a single 80/96 GB GPU (`H100`/`A100`/`RTX PRO 6000`).
+///
+/// Runs `MiniMaxAI/MiniMax-H3` with `--quantization fp8 --enable-cpu-offload --vae-use-tiling`
+/// on GPU `0`, tunneled to fixed local port **8813** ([`crate::STUDIO_H3_PORT`]).
+pub fn studio_h3_80gb_services() -> Vec<ServiceSpec> {
+    vec![ServiceSpec {
+        name: "h3-omni".into(),
+        runtime: ServiceRuntime::VllmOmni,
+        port: 8000,
+        devices: vec!["0".into()],
+        reserved_mb: 72_000,
+        env: BTreeMap::new(),
+        health: ServiceHealthProbe::HttpGet {
+            path: "/health".into(),
+            body_contains: None,
+        },
+        routing: ServiceRouting::LocalOnly,
+        fit: None,
+        local_port: Some(crate::STUDIO_H3_PORT),
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +513,25 @@ mod tests {
             serde_json::to_string(&ServiceRuntime::ComfyUi).expect("ser"),
             "\"comfy_ui\""
         );
+        assert_eq!(
+            serde_json::to_string(&ServiceRuntime::VllmOmni).expect("ser"),
+            "\"vllm_omni\""
+        );
+    }
+
+    #[test]
+    fn studio_h3_seeds_bind_fixed_port_8813_without_comfy() {
+        let s96 = studio_h3_96gb_services();
+        assert_eq!(s96.len(), 1);
+        assert_eq!(s96[0].runtime, ServiceRuntime::VllmOmni);
+        assert_eq!(s96[0].local_port, Some(crate::STUDIO_H3_PORT));
+        assert_eq!(s96[0].devices, vec!["0", "1"]);
+        assert!(matches!(s96[0].routing, ServiceRouting::LocalOnly));
+
+        let s80 = studio_h3_80gb_services();
+        assert_eq!(s80.len(), 1);
+        assert_eq!(s80[0].runtime, ServiceRuntime::VllmOmni);
+        assert_eq!(s80[0].local_port, Some(crate::STUDIO_H3_PORT));
+        assert_eq!(s80[0].devices, vec!["0"]);
     }
 }

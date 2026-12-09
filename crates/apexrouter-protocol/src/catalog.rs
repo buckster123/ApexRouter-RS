@@ -180,6 +180,8 @@ pub enum ImageType {
     Vllm,
     /// Multi-service studio image (llama-server + ComfyUI). See `docs/STUDIO.md` S6.
     Studio,
+    /// Dedicated zero-ComfyUI MiniMax H3 (`vLLM-Omni`) video/audio studio image (`docker/h3/`).
+    StudioH3,
 }
 
 /// **THE CONTAINER CONTRACT.** This is what makes a rented box actually serve tokens.

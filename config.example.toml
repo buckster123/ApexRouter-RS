@@ -217,6 +217,10 @@ studio = "ghcr.io/buckster123/vastai-studio:cu128"
 #   sha256:e42fe71e22d4e61945164fda8328ae7732159df75d5f1b363a7b92cd46d2cb84
 # Copy that into the value to pin. Default stays empty so a missing file is fail-closed.
 studio_digest = ""
+# Dedicated zero-ComfyUI MiniMax H3 (vLLM-Omni) studio image. See docker/h3/.
+studio_h3 = "ghcr.io/buckster123/vastai-h3:cu128"
+# Pin a sha256:64-hex digest from the vastai-h3-image GHA run before `studio up --recipe studio-h3-*`.
+studio_h3_digest = ""
 
 # Genuinely undiscoverable knowledge: which model needs which llama.cpp fork. A match here
 # FORCES the builder image, sets LLAMA_CPP_REPO/LLAMA_CPP_REF, and pushes a

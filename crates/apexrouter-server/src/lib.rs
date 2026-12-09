@@ -264,6 +264,11 @@ pub async fn build_state(
     if let Err(e) = apexrouter_core::catalog::ensure_studio_seeds(&paths, &cfg.docker.studio) {
         tracing::warn!(error = %e, "could not seed studio-96gb catalog entries");
     }
+    // Zero-ComfyUI MiniMax H3 (vLLM-Omni) profiles + recipes: additive seed, hand edits win.
+    if let Err(e) = apexrouter_core::catalog::ensure_studio_h3_seeds(&paths, &cfg.docker.studio_h3)
+    {
+        tracing::warn!(error = %e, "could not seed studio-h3 catalog entries");
+    }
     let state = Arc::new(AppState::new(
         paths,
         cfg,
