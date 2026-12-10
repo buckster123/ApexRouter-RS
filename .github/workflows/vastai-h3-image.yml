@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
     inputs:
       base_image:
-        description: Official vLLM-Omni MiniMax H3 base image
-        default: "vllm/vllm-omni:minimax-h3"
+        description: Official vLLM-Omni release base image (matched vllm + vllm-omni)
+        default: "vllm/vllm-omni:v0.34.0-x86_64"
       vllm_omni_ref:
         description: vLLM-Omni git ref / tag / commit SHA for modular #5720+ pipeline
         default: "main"
