@@ -648,17 +648,25 @@ pub fn default_profiles() -> Vec<SearchProfile> {
         },
         SearchProfile {
             id: id_from("studio-h3-80gb", ProfileId::parse),
-            label: "MiniMax H3 80 GB (1× H100 SXM/NVL/PCIE, FP8 + offload, zero ComfyUI)"
+            label: "MiniMax H3 80/96 GB (1× RTX PRO 6000 / H100, Ref2VA + offload, zero ComfyUI)"
                 .to_string(),
-            gpu_names: h100(),
+            gpu_names: {
+                let mut g = vec![
+                    "RTX PRO 6000 WS".to_string(),
+                    "RTX PRO 6000 S".to_string(),
+                    "RTX PRO 6000".to_string(),
+                ];
+                g.extend(h100());
+                g
+            },
             num_gpus_min: 1,
             num_gpus_max: 1,
             max_dph: Some(Money::from_usd(2.50)),
             min_reliability: 0.98,
             min_inet_down: 500,
-            min_disk_gb: 250,
+            min_disk_gb: 300,
             min_cuda: Some(12.4),
-            geo: GeoFilter::Any,
+            geo: GeoFilter::Eu,
             image_type: ImageType::StudioH3,
             extra: serde_json::Map::new(),
         },
@@ -820,13 +828,14 @@ pub fn default_studio_h3_80gb_recipe(h3_image: &str) -> Recipe {
             launch: StudioLaunch {
                 image: h3_image.to_owned(),
                 image_type: ImageType::StudioH3,
-                disk_gb: 250,
+                disk_gb: 300,
                 env: std::collections::BTreeMap::from([
                     ("HOST".into(), "127.0.0.1".into()),
                     ("H3_PORT".into(), "8000".into()),
                     ("MODEL_SOURCE".into(), "hf".into()),
                     ("H3_MODEL_REPO".into(), "MiniMaxAI/MiniMax-H3".into()),
-                    ("H3_QUANT".into(), "fp8".into()),
+                    ("H3_TASK_TYPE".into(), "ref2va".into()),
+                    ("H3_QUANT".into(), "none".into()),
                     ("H3_TP".into(), "1".into()),
                     ("H3_TEXT_ENCODER_TP".into(), "1".into()),
                     ("H3_CPU_OFFLOAD".into(), "1".into()),
@@ -1880,7 +1889,14 @@ mod tests {
         // The exact strings verified in docs/port/00c for the classic tiers, plus the
         // studio consumer vocabulary (4090 / 5090 class).
         let classic = ["RTX 3090", "H100 SXM", "H100 NVL", "H100 PCIE"];
-        let studio_vocab = ["RTX 4090", "RTX 4090 D", "RTX 5090"];
+        let studio_vocab = [
+            "RTX 4090",
+            "RTX 4090 D",
+            "RTX 5090",
+            "RTX PRO 6000 WS",
+            "RTX PRO 6000 S",
+            "RTX PRO 6000",
+        ];
         for prof in &p {
             assert!(!prof.gpu_names.is_empty(), "{prof:?}");
             for name in &prof.gpu_names {

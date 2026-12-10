@@ -17,13 +17,31 @@ MODELS_DIR="${MODELS_DIR:-/workspace/models}"
 PID_DIR="${STUDIO_PID_DIR:-/run/studio}"
 H3_VENV="${H3_VENV:-/opt/h3-venv}"
 H3_MODEL_REPO="${H3_MODEL_REPO:-MiniMaxAI/MiniMax-H3}"
-H3_QUANT="${H3_QUANT:-fp8}"
-H3_TP="${H3_TP:-2}"
+H3_TASK_TYPE="${H3_TASK_TYPE:-ref2va}"
+H3_QUANT="${H3_QUANT:-none}"
+H3_TP="${H3_TP:-1}"
 H3_TEXT_ENCODER_TP="${H3_TEXT_ENCODER_TP:-${H3_TP}}"
-H3_CPU_OFFLOAD="${H3_CPU_OFFLOAD:-0}"
+H3_CPU_OFFLOAD="${H3_CPU_OFFLOAD:-1}"
 H3_VAE_TILING="${H3_VAE_TILING:-1}"
 H3_EXTRA_ARGS="${H3_EXTRA_ARGS:-}"
 MODEL_SOURCE="${MODEL_SOURCE:-hf}"
+
+if [ -d /opt/vllm-omni ]; then
+    export PYTHONPATH="/opt/vllm-omni${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
+resolve_bin() {
+    local name="$1"
+    if [ -x "${H3_VENV}/bin/${name}" ]; then
+        printf '%s' "${H3_VENV}/bin/${name}"
+    elif command -v "${name}" >/dev/null 2>&1; then
+        command -v "${name}"
+    else
+        die "required binary '${name}' not found in ${H3_VENV}/bin or PATH"
+    fi
+}
+
+VLLM_BIN="$(resolve_bin vllm)"
 
 mkdir -p "${PID_DIR}" "${MODELS_DIR}"
 
@@ -36,30 +54,49 @@ fi
 MODEL_DIR="${MODELS_DIR}/$(basename "${H3_MODEL_REPO}")"
 mkdir -p "${MODEL_DIR}"
 
+weights_ready() {
+    case "${H3_TASK_TYPE}" in
+        ref2va) [ -f "${MODEL_DIR}/Ref2VA/model_index.json" ] && [ -f "${MODEL_DIR}/model_index.json" ] ;;
+        fl2va)  [ -f "${MODEL_DIR}/FL2VA/model_index.json" ] && [ -f "${MODEL_DIR}/model_index.json" ] ;;
+        *)      [ -f "${MODEL_DIR}/Ref2VA/model_index.json" ] && [ -f "${MODEL_DIR}/FL2VA/model_index.json" ] ;;
+    esac
+}
+
 fetch_weights() {
-    if [ -f "${MODEL_DIR}/model_index.json" ] || [ -f "${MODEL_DIR}/config.json" ]; then
+    if weights_ready; then
         log "weights already present at ${MODEL_DIR} ($(du -sh "${MODEL_DIR}" | awk '{print $1}')), skipping pull"
         return 0
     fi
-    log "pulling ${H3_MODEL_REPO} into ${MODEL_DIR} via ${MODEL_SOURCE}"
+    log "pulling ${H3_MODEL_REPO} (task_type=${H3_TASK_TYPE}) into ${MODEL_DIR} via ${MODEL_SOURCE}"
+    local -a PATTERNS=()
+    case "${H3_TASK_TYPE}" in
+        ref2va) PATTERNS=(model_index.json "Ref2VA/*") ;;
+        fl2va)  PATTERNS=(model_index.json "FL2VA/*") ;;
+        *)      PATTERNS=(model_index.json "FL2VA/*" "Ref2VA/*") ;;
+    esac
+
     local attempt
     for attempt in 1 2 3; do
         case "${MODEL_SOURCE}" in
             modelscope)
-                if "${H3_VENV}/bin/modelscope" download --model "${H3_MODEL_REPO}" \
+                local ms_bin
+                ms_bin="$(resolve_bin modelscope)"
+                if "${ms_bin}" download --model "${H3_MODEL_REPO}" \
                         --local_dir "${MODEL_DIR}"; then
                     return 0
                 fi
                 ;;
             hf)
+                local hf_bin
+                hf_bin="$(resolve_bin hf)"
                 if [ -n "${HF_ENDPOINT:-}" ]; then
                     if env -u HF_HUB_ENABLE_HF_TRANSFER \
-                        "${H3_VENV}/bin/hf" download "${H3_MODEL_REPO}" --local-dir "${MODEL_DIR}"; then
+                        "${hf_bin}" download "${H3_MODEL_REPO}" "${PATTERNS[@]}" --local-dir "${MODEL_DIR}"; then
                         return 0
                     fi
                 else
                     if env HF_HUB_ENABLE_HF_TRANSFER=1 \
-                        "${H3_VENV}/bin/hf" download "${H3_MODEL_REPO}" --local-dir "${MODEL_DIR}"; then
+                        "${hf_bin}" download "${H3_MODEL_REPO}" "${PATTERNS[@]}" --local-dir "${MODEL_DIR}"; then
                         return 0
                     fi
                 fi
@@ -85,11 +122,14 @@ ARGS=(
     --served-model-name "${H3_MODEL_REPO}"
 )
 
+if [ "${H3_TASK_TYPE}" = "ref2va" ] || [ "${H3_TASK_TYPE}" = "fl2va" ]; then
+    ARGS+=(--task-type "${H3_TASK_TYPE}")
+fi
 if [ -n "${H3_QUANT}" ] && [ "${H3_QUANT}" != "none" ]; then
     ARGS+=(--quantization "${H3_QUANT}")
 fi
 if [ "${H3_TP}" -gt 1 ]; then
-    ARGS+=(--tensor-parallel-size "${H3_TP}")
+    ARGS+=(--num-gpus "${H3_TP}" --tensor-parallel-size "${H3_TP}" --usp 1 --ring 1 --vae-patch-parallel-size "${H3_TP}")
 fi
 if [ "${H3_TEXT_ENCODER_TP}" -gt 1 ]; then
     ARGS+=(--text-encoder-tp-size "${H3_TEXT_ENCODER_TP}")
@@ -98,7 +138,7 @@ if [ "${H3_CPU_OFFLOAD}" = "1" ] || [ "${H3_CPU_OFFLOAD}" = "true" ]; then
     ARGS+=(--enable-cpu-offload)
 fi
 if [ "${H3_VAE_TILING}" = "1" ] || [ "${H3_VAE_TILING}" = "true" ]; then
-    ARGS+=(--vae-use-tiling)
+    ARGS+=(--vae-parallel-mode tile --vae-use-tiling)
 fi
 if [ -n "${H3_EXTRA_ARGS}" ]; then
     # shellcheck disable=SC2206
@@ -107,7 +147,9 @@ if [ -n "${H3_EXTRA_ARGS}" ]; then
 fi
 
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
-log "launching vLLM-Omni: ${H3_VENV}/bin/vllm ${ARGS[*]}"
-nohup "${H3_VENV}/bin/vllm" "${ARGS[@]}" > /var/log/h3-omni.log 2>&1 &
+export VLLM_OMNI_VIDEO_SYNC_TIMEOUT="${VLLM_OMNI_VIDEO_SYNC_TIMEOUT:-1800}"
+export FLASHINFER_DISABLE_VERSION_CHECK=1
+log "launching vLLM-Omni: ${VLLM_BIN} ${ARGS[*]}"
+nohup "${VLLM_BIN}" "${ARGS[@]}" > /var/log/h3-omni.log 2>&1 &
 echo $! > "${PIDFILE}"
 log "started pid $(cat "${PIDFILE}") (logs: /var/log/h3-omni.log)"

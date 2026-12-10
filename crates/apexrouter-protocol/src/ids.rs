@@ -334,7 +334,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn seed_ids_are_valid_slugs() {
         for s in ["studio-96gb", "studio-llm"] {
             assert!(slug_is_valid(s), "{s}");
