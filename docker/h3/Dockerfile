@@ -21,9 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl jq tini git aria2 ffmpeg libsndfile1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Ensure fast HuggingFace & ModelScope downloaders are present in the base Python,
-# and clone current vllm-omni main (modular FL2VA/Ref2VA pipeline from #5720+).
-RUN pip install --no-cache-dir -U "huggingface_hub[cli]>=0.36" hf_transfer modelscope \
+# Keep the base image's pinned huggingface_hub (1.x) and modelscope untouched; only add
+# hf_transfer for fast parallel pulls and clone current vllm-omni main (modular #5720+).
+RUN pip install --no-cache-dir --no-deps hf_transfer \
  && git clone --depth 1 --branch "${VLLM_OMNI_REF}" \
         https://github.com/vllm-project/vllm-omni.git /opt/vllm-omni \
  && mkdir -p /run/studio /workspace/models \
