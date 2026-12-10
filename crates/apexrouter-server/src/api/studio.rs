@@ -1224,8 +1224,10 @@ mod tests {
             expose_public: false,
             services: studio_96gb_services(),
         };
-        let mut docker = apexrouter_core::config::DockerCfg::default();
-        docker.studio_digest = apexrouter_core::config::PUBLISHED_STUDIO_DIGEST.to_owned();
+        let docker = apexrouter_core::config::DockerCfg {
+            studio_digest: apexrouter_core::config::PUBLISHED_STUDIO_DIGEST.to_owned(),
+            ..Default::default()
+        };
         let c = studio_to_container(&launch, &docker);
         assert_eq!(
             c.image,

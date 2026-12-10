@@ -9,11 +9,11 @@ name: vastai-h3 image
 on:
   workflow_dispatch:
     inputs:
-      vllm_version:
-        description: Pinned vLLM release version
-        default: "0.11.0"
+      base_image:
+        description: Official vLLM-Omni MiniMax H3 base image
+        default: "vllm/vllm-omni:minimax-h3"
       vllm_omni_ref:
-        description: vLLM-Omni git ref / tag / commit SHA
+        description: vLLM-Omni git ref / tag / commit SHA for modular #5720+ pipeline
         default: "main"
 
 permissions:
@@ -47,7 +47,7 @@ jobs:
       - name: Build and push vastai-h3:cu128
         run: |
           docker build -f docker/h3/Dockerfile \
-            --build-arg VLLM_VERSION='${{ inputs.vllm_version }}' \
+            --build-arg BASE_IMAGE='${{ inputs.base_image }}' \
             --build-arg VLLM_OMNI_REF='${{ inputs.vllm_omni_ref }}' \
             -t ghcr.io/buckster123/vastai-h3:cu128 \
             -t ghcr.io/buckster123/vastai-h3:cu128-${{ steps.date.outputs.stamp }} \

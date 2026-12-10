@@ -686,7 +686,9 @@ mod tests {
             desired: DesiredState::Running,
             started_at_unix: 1_780_000_000,
         };
-        store.save_services(&[svc.clone()]).expect("save services");
+        store
+            .save_services(std::slice::from_ref(&svc))
+            .expect("save services");
         assert_eq!(store.load_services().expect("reload"), vec![svc]);
 
         let studio = StudioRecord {
